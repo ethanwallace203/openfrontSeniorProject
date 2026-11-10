@@ -82,7 +82,7 @@ const MAX_SPAWN_PHASE_TICKS = 10_000;
 // so it can never corrupt the JSON stream.
 console.log = console.info = console.warn = console.debug = (...args: unknown[]): void => {
   process.stderr.write(args.map(String).join(" ") + "\n");
-};
+}
 
 /** Accepts either the enum key ("WorldMap"-style, as session.ts does) or
  * the enum value (the display string, as game records store it). */

@@ -55,7 +55,7 @@ class PlayerScalars(BaseModel):
     # The engine's PlayerID — what intents reference players by
     # (attack.targetID, donate_*.recipient, ...); not the same as clientID.
     # Optional only so snapshots written before it was recorded still parse.
-    id: str | None = None
+    id: str
     clientID: str | None
     smallID: int
     username: str
