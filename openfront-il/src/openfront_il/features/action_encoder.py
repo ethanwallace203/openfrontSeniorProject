@@ -331,6 +331,33 @@ def encode_legality_mask(
     return mask
 
 
+# Which tiles each tile-target action may click, by rule name — see
+# encode_tile_target_mask for what each one means. tile_target_rule picks
+# the rule; the numpy mask here and gpu_encoder.tile_target_mask both
+# switch on it, so the two can't disagree about which rule applies.
+TILE_RULES = ("none", "spawn", "boat", "water", "not_own", "port", "own")
+
+
+def tile_target_rule(action_type: int, unit_type: int) -> str:
+    """The ``TILE_RULES`` entry for ``action_type`` (with ``unit_type``
+    for ``build_unit``); ``"none"`` for an action that takes no tile."""
+    name = ACTION_TYPES[action_type]
+    if name in ("spawn", "boat"):
+        return name
+    if name == "move_warship":
+        return "water"
+    if name == "build_unit":
+        unit_name = UNIT_TYPES[unit_type]
+        if unit_name in _NUKE_UNIT_TYPES:
+            return "not_own"
+        if unit_name == "Warship":
+            return "water"
+        if unit_name == "Port":
+            return "port"
+        return "own"
+    return "none"
+
+
 def encode_tile_target_mask(spatial: np.ndarray, action_type: int, unit_type: int) -> np.ndarray:
     """``(H, W)`` bool mask of tiles that are plausible targets for
     ``action_type`` (with ``unit_type`` for ``build_unit``), derived from
@@ -354,36 +381,31 @@ def encode_tile_target_mask(spatial: np.ndarray, action_type: int, unit_type: in
     mine = spatial_channel(spatial, "owned_by_viewer")
     ally = spatial_channel(spatial, "owned_by_ally")
     is_owned: np.ndarray = mine | ally | spatial_channel(spatial, "owned_by_enemy")
-    not_land: np.ndarray = ~is_land
-    name = ACTION_TYPES[action_type]
+    rule = tile_target_rule(action_type, unit_type)
 
-    if name == "spawn":
+    if rule == "spawn":
         return np.asarray(is_land & ~is_owned)
-    if name == "boat":
+    if rule == "boat":
         # The engine lands on the clicked tile's *owner's* nearest reachable
         # shore (TransportShipUtils.targetTransportTile), so the click can
         # be anywhere inland in their territory — not only on the coast.
         # Allies are excluded: the boat would be refused (canAttackPlayer).
         return np.asarray(is_land & ~mine & ~ally)
-    if name == "move_warship":
-        return not_land
-    if name == "build_unit":
-        unit_name = UNIT_TYPES[unit_type]
-        if unit_name in _NUKE_UNIT_TYPES:
-            # A nuke's tile is its target: anywhere but your own territory.
-            return np.asarray(~mine)
-        if unit_name == "Warship":
-            return not_land
-        if unit_name == "Port":
-            # The engine searches PORT_SHORE_RADIUS (Manhattan) around the
-            # click for a shore tile you own (PlayerImpl.portSpawn), so only
-            # your territory within reach of your own coast can work.
-            return np.asarray(
-                mine
-                & _within_manhattan(
-                    mine & spatial_channel(spatial, "is_shoreline"), PORT_SHORE_RADIUS
-                )
-            )
+    if rule == "water":
+        # move_warship, or building a Warship.
+        return np.asarray(~is_land)
+    if rule == "not_own":
+        # A nuke's tile is its target: anywhere but your own territory.
+        return np.asarray(~mine)
+    if rule == "port":
+        # The engine searches PORT_SHORE_RADIUS (Manhattan) around the
+        # click for a shore tile you own (PlayerImpl.portSpawn), so only
+        # your territory within reach of your own coast can work.
+        return np.asarray(
+            mine
+            & _within_manhattan(mine & spatial_channel(spatial, "is_shoreline"), PORT_SHORE_RADIUS)
+        )
+    if rule == "own":
         return mine
     return np.zeros_like(is_land)
 

@@ -46,12 +46,14 @@ test_fraction: 0.1
 # Hardware. "auto" = CUDA if available, else CPU; "cuda" errors instead of
 # silently falling back to CPU.
 device: auto
-# Background processes rebuilding examples. Measured: one Europe-size
-# example takes ~117ms to rebuild on one core vs ~24ms to train on a 3090,
-# so fewer than ~5 workers leaves the GPU waiting. 0 = load in the
-# training process. Peak RAM is mostly batches queued by workers (2 per
-# worker): measured ~16GB total at Europe size with 8 workers, batch 16.
-num_workers: 6
+# Background processes reading + decoding raw examples; the whole-map
+# encoding runs on the GPU (features/gpu_encoder.py). Measured on real
+# maps (~3.3M tiles): ~9ms per example in a worker, vs ~24ms to train and
+# ~8ms to encode on the GPU, so one worker keeps up and two leave headroom.
+# (Before the GPU encoder a worker took ~235ms per example and needed 6+.)
+# 0 = load in the training process. Peak RAM is mostly batches queued by
+# workers (2 per worker).
+num_workers: 2
 # bf16 autocast on CUDA. Measured on a 3090 at Europe size, batch 16:
 # 47 -> 24 ms/example and 17.8 -> 13.0GB peak. Ignored on CPU.
 mixed_precision: true

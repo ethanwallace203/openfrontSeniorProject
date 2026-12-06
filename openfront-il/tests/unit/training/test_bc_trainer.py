@@ -351,8 +351,9 @@ class TestMapGroupedBatchSampler:
                 persistent=False,
             )
             height, width = dataset.table.map_shape("USR3SJiv")
+            encoder = bc_trainer.DeviceBatchEncoder(dataset.table, torch.device("cpu"))
             for cpu_batch in loader:
-                batch = bc_trainer._to_device(cpu_batch, torch.device("cpu"))
+                batch = bc_trainer._to_device(cpu_batch, torch.device("cpu"), encoder)
                 assert batch["spatial"].shape[1:] == (len(SPATIAL_CHANNELS), height, width)
             dataset.close()
         finally:
@@ -393,28 +394,63 @@ class TestSpatialPacking:
         assert torch.all(batch["spatial"][0, :, :4, :4] == 1)
         assert torch.all(batch["spatial"][0, :, 4:, :] == 0)
 
-    def test_dataset_item_unpacks_to_the_encoded_spatial(self, tmp_path: Path) -> None:
-        """What the trainer feeds the model (packed in the worker, unpacked on
-        device) equals the full tensor evaluation and play use."""
+    @pytest.mark.parametrize(
+        "device",
+        [
+            "cpu",
+            pytest.param(
+                "cuda",
+                marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU"),
+            ),
+        ],
+    )
+    def test_device_encoded_batch_matches_numpy_examples(self, device: str) -> None:
+        """What the trainer feeds the model (raw in the worker, encoded on
+        the device) equals what ExampleTable.example builds with numpy —
+        the inputs evaluation and play use."""
         paths.SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
         shutil.copy(FIXTURE, paths.snapshot_path("USR3SJiv"))
         dataset_builder.build_dataset_for_game("USR3SJiv")
         try:
             dataset = bc_trainer.BCDataset(["USR3SJiv"])
             full = ExampleTable(["USR3SJiv"])
-            for index in (0, len(dataset) // 2, len(dataset) - 1):
-                expected = full.example(index)
-                item = dataset[index]
-                batch = bc_trainer._to_device(
-                    bc_trainer.collate_examples([item]), torch.device("cpu")
+            encoder = bc_trainer.DeviceBatchEncoder(dataset.table, torch.device(device))
+            indices = list(range(0, len(dataset), max(1, len(dataset) // 6)))
+            batch = bc_trainer._to_device(
+                bc_trainer.collate_examples([dataset[i] for i in indices]),
+                torch.device(device),
+                encoder,
+            )
+            assert not set(bc_trainer._RAW_FIELDS) & set(batch)
+            for row, index in enumerate(indices):
+                expected = {
+                    key: torch.from_numpy(np.asarray(value))
+                    for key, value in full.example(index).items()
+                }
+                count = expected["player_features"].shape[0]
+                assert torch.equal(batch["spatial"][row].cpu(), expected["spatial"])
+                assert torch.equal(batch["tile_legal"][row].cpu(), expected["tile_legal"])
+                assert torch.equal(
+                    batch["candidate_cells"][row].cpu(), expected["candidate_cells"].long()
                 )
-                assert torch.equal(batch["spatial"][0], torch.from_numpy(expected["spatial"]))
-                assert torch.equal(item["tile_legal"], torch.from_numpy(expected["tile_legal"]))
+                assert torch.equal(
+                    batch["player_features"][row, :count].cpu(), expected["player_features"]
+                )
+                assert not batch["player_features"][row, count:].any()
+                assert torch.equal(
+                    batch["player_legal"][row, :count].cpu(), expected["player_legal"]
+                )
+                assert batch["target_player"][row].item() == int(expected["target_player"])
             full.close()
             dataset.close()
         finally:
             shutil.rmtree(paths.SNAPSHOTS_DIR, ignore_errors=True)
             shutil.rmtree(paths.PROCESSED_DIR, ignore_errors=True)
+
+    def test_raw_batch_without_an_encoder_raises(self) -> None:
+        batch = {"tile_state": torch.zeros(1, 1, 4, 4, dtype=torch.int16)}
+        with pytest.raises(ValueError, match="DeviceBatchEncoder"):
+            bc_trainer._to_device(batch, torch.device("cpu"))
 
 
 class TestMakeLoader:

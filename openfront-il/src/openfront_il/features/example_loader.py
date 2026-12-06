@@ -32,15 +32,22 @@ import pyarrow.parquet as pq
 from openfront_il.features.action_encoder import (
     ACTION_TYPES,
     PLAYER_TARGET_ACTION_TYPES,
+    TILE_RULES,
     TILE_TARGET_ACTION_TYPES,
     encode_player_target_mask,
     encode_tile_target_mask,
+    tile_target_rule,
 )
 from openfront_il.features.observation_encoder import (
     FLAT_FEATURES,
+    decode_terrain,
+    decode_tile_state,
     encode_candidate_cells,
     encode_player_candidates,
     encode_spatial_packed,
+    owner_bits_table,
+    player_candidate_scalars,
+    unit_tile_bits,
     unpack_spatial,
 )
 from openfront_il.replay import loader
@@ -68,9 +75,9 @@ class ExampleTable:
         is the default 3-layer encoder's factor (2**3).
 
         ``packed_spatial``: return ``spatial_packed`` (``encode_spatial_packed``,
-        ``(H, W)`` int32) instead of the full ``spatial`` tensor. The training
-        DataLoader uses this — building and shipping 25 full-map channels
-        per example was its bottleneck; the trainer unpacks on the GPU."""
+        ``(H, W)`` int32) instead of the full ``spatial`` tensor from
+        ``example``. (Training uses ``raw_example`` instead, which leaves
+        all the full-map work to the GPU.)"""
         self.game_ids = game_ids
         self.cell_factor = cell_factor
         self.packed_spatial = packed_spatial
@@ -81,6 +88,7 @@ class ExampleTable:
         self.rows: pd.DataFrame = pd.concat(tables, ignore_index=True) if tables else pd.DataFrame()
 
         self._indexes = {game_id: loader.index_snapshots(game_id) for game_id in game_ids}
+        self._game_positions = {game_id: position for position, game_id in enumerate(game_ids)}
         self._files: dict[str, BinaryIO] = {}
 
     def __len__(self) -> int:
@@ -145,7 +153,6 @@ class ExampleTable:
         small_id = int(row["small_id"])
         action_type = int(row["action_type"])
         unit_type = int(row["unit_type"])
-        action_name = ACTION_TYPES[action_type]
 
         # The tile mask reads its few channels straight from either form.
         packed = encode_spatial_packed(header, tick, viewer_small_id=small_id)
@@ -154,8 +161,85 @@ class ExampleTable:
             if self.packed_spatial
             else {"spatial": unpack_spatial(packed)}
         )
-        flat = row[FLAT_FEATURES].to_numpy(dtype=np.float32)
-        legality_mask = np.asarray(row["legality_mask"], dtype=bool)
+        candidate_ids, player_features = encode_player_candidates(header, tick, small_id)
+        candidate_cells = encode_candidate_cells(
+            header, tick, small_id, candidate_ids, self.cell_factor
+        )
+        return {
+            **spatial_entry,
+            **self._labels(row, tick, candidate_ids),
+            "tile_legal": encode_tile_target_mask(packed, action_type, unit_type),
+            "player_features": player_features,
+            "candidate_cells": candidate_cells,
+        }
+
+    def game_index(self, game_id: str) -> int:
+        """``game_id``'s position in ``game_ids`` — what ``raw_example``
+        reports as ``game_index``."""
+        return self._game_positions[game_id]
+
+    def terrain(self, game_index: int) -> np.ndarray:
+        """``(H, W)`` ``uint8`` terrain of ``game_ids[game_index]``. It never
+        changes tick to tick, so ``raw_example`` leaves it out and the
+        trainer decodes it once per game."""
+        # .copy(): writable, for torch.from_numpy (see raw_example).
+        return decode_terrain(self._indexes[self.game_ids[game_index]].header).copy()
+
+    def raw_example(self, index: int) -> dict[str, np.ndarray | np.int64]:
+        """``example`` with only the CPU-bound work done: everything that
+        needs the whole tile map is left for ``gpu_encoder.encode_example``
+        (see that module's docstring for the measurements behind the split).
+
+        Same labels as ``example`` (``flat``, ``action_type``,
+        ``unit_type``, ``legality_mask``, ``target_x``/``target_y``,
+        ``player_legal``, ``target_player``, ``amount_bucket``), plus:
+
+        - ``tile_state`` ``[H, W]`` int16: the raw tile state (the engine's
+          uint16 bits reinterpreted; ``gpu_encoder.tile_state_int32`` undoes
+          it). Half the size of the packed int32 spatial.
+        - ``game_index`` (0-d int64): ``terrain(game_index)`` is this
+          example's terrain.
+        - ``viewer_small_id`` (0-d int64), ``tile_rule`` (0-d int64, an
+          index into ``action_encoder.TILE_RULES``).
+        - ``owner_bits`` ``[4096]`` int32, ``unit_tiles`` ``[K]`` int64,
+          ``unit_bits`` ``[K]`` int32: ``observation_encoder.owner_bits_table``
+          and ``unit_tile_bits``.
+        - ``candidate_ids`` ``[N]`` int64 and ``player_scalars`` ``[N, P]``
+          float32: ``player_candidate_scalars`` (map-derived columns 0).
+        """
+        row = self.rows.iloc[index]
+        game_id = row["game_id"]
+        header = self._indexes[game_id].header
+        tick = self._tick(game_id, int(row["tick"]))
+        small_id = int(row["small_id"])
+        action_type = int(row["action_type"])
+        unit_type = int(row["unit_type"])
+
+        # .copy(): frombuffer's array is read-only, which torch.from_numpy
+        # warns about.
+        tile_state = decode_tile_state(header, tick).view(np.int16).copy()
+        unit_tiles, unit_bits = unit_tile_bits(tick, small_id, header.height, header.width)
+        candidate_ids, player_scalars = player_candidate_scalars(tick, small_id)
+        return {
+            **self._labels(row, tick, candidate_ids),
+            "tile_state": tile_state,
+            "game_index": np.int64(self.game_index(game_id)),
+            "viewer_small_id": np.int64(small_id),
+            "tile_rule": np.int64(TILE_RULES.index(tile_target_rule(action_type, unit_type))),
+            "owner_bits": owner_bits_table(tick, small_id),
+            "unit_tiles": unit_tiles,
+            "unit_bits": unit_bits,
+            "candidate_ids": candidate_ids,
+            "player_scalars": player_scalars,
+        }
+
+    def _labels(
+        self, row: pd.Series, tick: TickSnapshot, candidate_ids: np.ndarray
+    ) -> dict[str, np.ndarray | np.int64]:
+        """The fields ``example`` and ``raw_example`` share: flat features,
+        the action labels, and the legality masks that need no tile map."""
+        action_type = int(row["action_type"])
+        action_name = ACTION_TYPES[action_type]
 
         target_x = target_y = -1
         if action_name in TILE_TARGET_ACTION_TYPES and not (
@@ -163,13 +247,6 @@ class ExampleTable:
         ):
             target_x, target_y = int(row["target_x"]), int(row["target_y"])
 
-        candidate_ids, player_features = encode_player_candidates(header, tick, small_id)
-        candidate_cells = encode_candidate_cells(
-            header, tick, small_id, candidate_ids, self.cell_factor
-        )
-        player_legal = encode_player_target_mask(
-            tick.legal[row["client_id"]], candidate_ids, action_type
-        )
         target_player = -1
         if action_name in PLAYER_TARGET_ACTION_TYPES and not pd.isna(row["target_player_small_id"]):
             matches = np.flatnonzero(candidate_ids == int(row["target_player_small_id"]))
@@ -182,17 +259,15 @@ class ExampleTable:
         amount_bucket = -1 if pd.isna(raw_bucket) else int(raw_bucket)
 
         return {
-            **spatial_entry,
-            "flat": flat,
+            "flat": row[FLAT_FEATURES].to_numpy(dtype=np.float32),
             "action_type": np.int64(action_type),
-            "unit_type": np.int64(unit_type),
-            "legality_mask": legality_mask,
+            "unit_type": np.int64(int(row["unit_type"])),
+            "legality_mask": np.asarray(row["legality_mask"], dtype=bool),
             "target_x": np.int64(target_x),
             "target_y": np.int64(target_y),
-            "tile_legal": encode_tile_target_mask(packed, action_type, unit_type),
-            "player_features": player_features,
-            "candidate_cells": candidate_cells,
-            "player_legal": player_legal,
+            "player_legal": encode_player_target_mask(
+                tick.legal[row["client_id"]], candidate_ids, action_type
+            ),
             "target_player": np.int64(target_player),
             "amount_bucket": np.int64(amount_bucket),
         }
