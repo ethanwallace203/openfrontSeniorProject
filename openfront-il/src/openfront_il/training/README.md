@@ -96,10 +96,22 @@ synthetic Europe-size (2904x1672) inputs:
 | 3090 training, fp32, batch 16 | ~47 ms (17.8GB peak) |
 | 3090 training, bf16, batch 16 | ~24 ms (13.0GB peak) |
 | 3090, batch 32 | out of memory, fp32 and bf16 |
-| Rebuilding one example from snapshots (one CPU core) | ~117 ms |
+| Rebuilding one example fully on the CPU, numpy (one core) | ~117 ms synthetic, ~235 ms on real maps |
 
-The last row is why `num_workers` matters: at ~117 ms to rebuild vs ~24
-ms to train, fewer than ~5 workers leave the GPU idle. Smaller maps are
+That last row used to set `num_workers`: at ~235 ms to rebuild vs ~24 ms
+to train, even 6 workers left the GPU idle. Profiled on real maps (~3.3M
+tiles), only ~10-15 ms of it has to run on a CPU (reading the tick,
+parsing its JSON, gzip-decoding the tile state); the rest was whole-map
+array work. So the work is now split:
+
+| Measured on real maps, ~3.3M tiles, RTX 3090 | per example |
+|---|---|
+| Worker: `ExampleTable.raw_example` (read, parse, decode, small per-tick tables) | ~9 ms |
+| Training process: `DeviceBatchEncoder` on the GPU (spatial, tile mask, player features, candidate cells) | ~8 ms |
+
+so 1-2 workers keep the GPU busy (`configs/training.yaml` uses 2). The
+GPU encoder (`features/gpu_encoder.py`) is tested to match the numpy
+encoder exactly, which play and evaluation still use. Smaller maps are
 proportionally cheaper on every row.
 
 ### RAM
