@@ -47,7 +47,7 @@ BEST_PATH = CHECKPOINT_DIR / "best.pt"      # best weights so far (averaged over
 WINDOW = 10
 
 
-EPISODES = 10
+EPISODES = 100000000
 STEPS_PER_EPISODE = 2000
 LEARNING_RATE = 1e-5         # small since were fine tuning a policy already made, (don't want to wreck what we already have)
 GAMMA = 0.99
