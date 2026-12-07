@@ -75,7 +75,7 @@ export function buildTerrainHeader(
   };
 }
 
-function playerScalars(player: Player): PlayerScalars {
+function playerScalars(game: Game, player: Player): PlayerScalars {
   return {
     id: player.id(),
     clientID: player.clientID(),
@@ -89,6 +89,7 @@ function playerScalars(player: Player): PlayerScalars {
     numTilesOwned: player.numTilesOwned(),
     gold: player.gold().toString(),
     troops: player.troops(),
+    maxTroops: game.config().maxTroops(player),
   };
 }
 
@@ -210,7 +211,7 @@ export function buildTickSnapshot(
   actionsByClient: Record<string, StampedIntent[]>,
   winner: { kind: string; id: string } | null,
 ): TickSnapshot {
-  const players = game.allPlayers().map(playerScalars);
+  const players = game.allPlayers().map((player) => playerScalars(game, player));
   const units: UnitSnapshot[] = [];
   const attacks: AttackSnapshot[] = [];
   const alliances: AllianceSnapshot[] = [];

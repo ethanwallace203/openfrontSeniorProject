@@ -1,9 +1,15 @@
+import math
+
 import gymnasium as gym
-from openfront_il.agent.live_game import LiveGame, AGENT_CLIENT_ID  # adjust to the real filename
-from openfront_il.features.observation_encoder import (
-    encode_observation, encode_player_candidates, encode_candidate_cells,
-    decode_terrain)
+
+from openfront_il.agent.live_game import AGENT_CLIENT_ID, LiveGame  # adjust to the real filename
 from openfront_il.features.action_encoder import encode_legality_mask
+from openfront_il.features.observation_encoder import (
+    decode_terrain,
+    encode_candidate_cells,
+    encode_observation,
+    encode_player_candidates,
+)
 
 # ---------------------------------------------------------------- reward tuning
 # Every term below is computed in every phase. The phase only changes how much
@@ -12,11 +18,11 @@ from openfront_il.features.action_encoder import encode_legality_mask
 #
 # Terms (all are per-step changes, so passive growth is mostly handled by the
 # baseline subtraction in rl_train.py):
-#   tiles         relative growth in tiles owned
+#   tiles         log change in tiles owned (losses count too)
 #   gold_spent    fraction of gold spent this step (spending = building/acting)
 #   gold_growth   relative growth in gold (only increases count)
 #   allies        number of new alliances this step
-#   army          relative growth in troops (only increases count)
+#   army          log change in troops (losses count too)
 #   enemy_damage  relative drop in the tiles owned by enemies
 #   kills         number of enemies that died this step (approximate: it also
 #                 counts deaths the agent did not cause)
@@ -29,26 +35,43 @@ PHASE_WEIGHTS = {
 # Terminal rewards, same in every phase. Sized against a whole game's growth
 # rewards (+10 to +80 per game measured): at 1.0 / 0.5 they were noise, and
 # the agent learned to spam attacks for growth and die (80 losses of 80).
+#
+# Order of outcomes, best first: win > step cap as the largest player >
+# step cap smaller than someone > loss. Measured before this ordering: a
+# game that clung on at 426 tiles to the step cap scored +101.7, more than
+# any win (+59 to +62), and losses at 0 tiles still scored +18 to +52.
+#   win             WIN_BONUS + the survival bonus for the steps left, so
+#                   winning early is never worth less than hanging on
+#   loss            -LOSS_PENALTY, and the survival bonus it collected is
+#                   taken back
+#   step cap        keeps the survival bonus only as the largest player
 WIN_BONUS = 30.0
-LOSS_PENALTY = 10.0     # eliminated, or someone else won
+LOSS_PENALTY = 30.0     # eliminated, or someone else won
 
-# Per step the agent is still alive, so dying at step 66 scores worse than
-# dying at step 873 even before it can win.
+# Per step the agent is still alive (see the outcomes above for when it's
+# kept), so a long game played well scores more than a short one.
 SURVIVAL_BONUS = 0.02
 
-# Troops sent per attack/boat, as a fraction of the troops the agent had.
-# Sending up to SEND_TARGET is free; each 1.0 of fraction beyond it costs
-# SEND_COST (all troops: -0.7). Troop regrowth peaks with the army around
-# 42% of its maximum, so staying near 30% per attack keeps it regrowing
-# fast. It's a cost, not a ban: a big attack that kills an enemy or takes
-# a lot of land earns more than it costs (enemy_damage, kills, tiles).
-SEND_TARGET = 0.30
-SEND_COST = 1.0
+# Troop reserve. Regrowth per tick in the engine (Config.ts
+# troopIncreaseRate) is (10 + troops^0.73 / 4) * (1 - troops / max), which
+# peaks with the army at 0.73 / 1.73 = 42% of its maximum; at 30% it still
+# grows at 94% of that peak, and it falls off fast below. So keep at least
+# RESERVE of max troops at home. Attacks/boats that send troops from below
+# that line pay RESERVE_COST per reserve's worth sent (draining a full
+# reserve to 0: -RESERVE_COST). Only what an attack itself takes below the
+# line counts, so a small army early on isn't punished for being small,
+# but a string of attacks that keeps the army drained pays for each one.
+# A cost, not a ban: a big attack that kills an enemy or takes a lot of
+# land earns more than it costs (enemy_damage, kills, tiles).
+RESERVE = 0.30
+RESERVE_COST = 0.5
 _SEND_ACTIONS = ("attack", "boat")
 
-# Largest relative change (tiles, gold, troops, enemy tiles) one step can
-# count: 1.0 = doubling. See _reward's rel().
+# Largest relative change (gold, enemy tiles) one step can count: 1.0 =
+# doubling. Tiles and troops use log changes capped at the same doubling,
+# LOG_CAP. See _reward's rel() and logchange().
 REL_CAP = 1.0
+LOG_CAP = math.log(1.0 + REL_CAP)
 
 IDLE_LIMIT = 15        # noops in a row allowed before punishing
 IDLE_COST = 0.02        # penalty per noop beyond the limit
@@ -66,14 +89,20 @@ class OpenFrontEnv(gym.Env):
     whole-map work, so doing it here too would double its cost every step."""
 
     def __init__(self, map="Onion", bots=4, ticks_per_step=10, cell_factor=8,
-                 encode_observations=True, difficulty="Medium", nations=None):
+                 encode_observations=True, difficulty="Medium", nations=None,
+                 max_steps=None):
         self.game = LiveGame()
         self.map, self.bots = map, bots
         # Opponent strength. reset(options={"difficulty": ..., "nations": ...})
         # overrides them for that game and the ones after it. nations: a
         # count, "default", "disabled", or None (the engine's default).
         self.difficulty, self.nations = difficulty, nations
-        self.send_fraction = 0.0
+        # Step cap: step() reports truncated on the last step, and the
+        # terminal rewards need it (see WIN_BONUS). None: no cap.
+        self.max_steps = max_steps
+        self.steps = 0
+        self.survival_paid = 0.0
+        self.reserve_breach = 0.0
         self.ticks_per_step = ticks_per_step
         self.cell_factor = cell_factor
         self.encode_observations = encode_observations
@@ -98,23 +127,29 @@ class OpenFrontEnv(gym.Env):
         self.has_bots = any(p.type == "BOT" for p in self.game.tick.players)
         self.phase = 1
         self.idle_streak = 0
+        self.steps = 0
+        self.survival_paid = 0.0
+        self.reserve_breach = 0.0
         self.prev = self._stats()
         return (self._observe() if self.encode_observations else None), {}
 
     def step(self, intent):  # intent: dict from decode_action, or None
         # Idle counter: consecutive steps with no action. Any action resets it.
         self.idle_streak = self.idle_streak + 1 if intent is None else 0
-        self.send_fraction = self._send_fraction(intent)
+        self.reserve_breach = self._reserve_breach(intent)
 
         self.game.step([intent] if intent else [], self.ticks_per_step)
+        self.steps += 1
         done = self.game.is_done
         won = self.game.agent_won
-        reward, terms = self._reward(done, won)
+        truncated = (not done and self.max_steps is not None
+                     and self.steps >= self.max_steps)
+        reward, terms = self._reward(done, won, truncated)
         observe = self.encode_observations and self.game.agent_alive
         obs = self._observe() if observe else None
         info = {"won": won, "phase": self.phase,
                 "idle_streak": self.idle_streak, "reward_terms": terms}
-        return obs, reward, done, False, info
+        return obs, reward, done, truncated, info
 
     def _observe(self):
         h, t, v = self.game.header, self.game.tick, self.viewer
@@ -130,15 +165,31 @@ class OpenFrontEnv(gym.Env):
 
     # ------------------------------------------------------------------ state
 
-    def _send_fraction(self, intent):
-        """Fraction of the agent's troops an attack/boat intent sends; 0 for
+    def _reserve_breach(self, intent):
+        """How far below the reserve line (RESERVE of max troops) an
+        attack/boat intent takes the army, counting only what this attack
+        takes below it, as a fraction of the reserve (0 to 1). 0 for
         anything else, or when the amount is left to the engine (None)."""
         if not intent or intent.get("type") not in _SEND_ACTIONS:
             return 0.0
         sent, agent = intent.get("troops"), self.game.agent
-        if sent is None or agent is None or agent.troops <= 0:
+        if sent is None or agent is None:
             return 0.0
-        return min(float(sent) / float(agent.troops), 1.0)
+        line = RESERVE * float(agent.maxTroops or 0.0)  # cap from the engine
+        if line <= 0:
+            return 0.0
+        troops = float(agent.troops)
+        after = troops - min(float(sent), troops)
+        below_before = max(0.0, line - troops)
+        below_after = max(0.0, line - after)
+        return min((below_after - below_before) / line, 1.0)
+
+    def is_largest(self):
+        """Whether the agent owns the most tiles of any player (ties count)."""
+        players = self.game.tick.players
+        mine = next((p.numTilesOwned for p in players if p.smallID == self.viewer), 0)
+        others = [p.numTilesOwned for p in players if p.smallID != self.viewer]
+        return mine > 0 and mine >= max(others, default=0)
 
     def _stats(self):
         """Snapshot of the numbers the reward compares from step to step."""
@@ -186,7 +237,7 @@ class OpenFrontEnv(gym.Env):
 
     # ----------------------------------------------------------------- reward
 
-    def _reward(self, done, won):
+    def _reward(self, done, won, truncated=False):
         now, prev = self._stats(), self.prev
         self._update_phase()
 
@@ -202,12 +253,26 @@ class OpenFrontEnv(gym.Env):
                 return 0.0
             return max(-REL_CAP, min(REL_CAP, (a - b) / b))
 
+        def logchange(a, b):
+            """log(a / b), capped at +/-LOG_CAP; 0 from nothing, -LOG_CAP to
+            nothing. Unlike rel(), a drop and the regrowth back cancel out
+            (halve then double: -0.69 + 0.69), so the terms over a game add
+            up to log(end / start). With rel() (-0.5 + 1.0) and the army
+            counting only growth, draining the army by attacking and letting
+            it regrow paid every time: measured, a game that clung on at 426
+            tiles scored more than any win."""
+            if b <= 0:
+                return 0.0
+            if a <= 0:
+                return -LOG_CAP
+            return max(-LOG_CAP, min(LOG_CAP, math.log(a / b)))
+
         terms = {
-            "tiles": rel(now["tiles"], prev["tiles"]),
+            "tiles": logchange(now["tiles"], prev["tiles"]),
             "gold_spent": max(0.0, prev["gold"] - now["gold"]) / max(prev["gold"], 1.0),
             "gold_growth": max(0.0, rel(now["gold"], prev["gold"])),
             "allies": float(max(0, now["allies"] - prev["allies"])),
-            "army": max(0.0, rel(now["troops"], prev["troops"])),
+            "army": logchange(now["troops"], prev["troops"]),
             "enemy_damage": max(0.0, -rel(now["enemy_tiles"], prev["enemy_tiles"])),
             "kills": float(max(0, prev["enemies_alive"] - now["enemies_alive"])),
         }
@@ -220,20 +285,25 @@ class OpenFrontEnv(gym.Env):
             extra = min(self.idle_streak - IDLE_LIMIT, IDLE_COST_CAP)
             reward -= IDLE_COST * extra
 
-        # Oversized attacks: free up to SEND_TARGET, a cost beyond it.
-        oversend = max(0.0, self.send_fraction - SEND_TARGET)
-        terms["oversend"] = oversend
-        reward -= SEND_COST * oversend
+        # Attacking from below the troop reserve.
+        terms["reserve_breach"] = self.reserve_breach
+        reward -= RESERVE_COST * self.reserve_breach
 
         # Staying alive (ended games get the terminal reward instead).
         alive = self.game.agent is not None and not done
         terms["alive"] = float(alive)
         if alive:
             reward += SURVIVAL_BONUS
+            self.survival_paid += SURVIVAL_BONUS
 
-        # Same terminal reward in every phase.
-        if done:
-            reward += WIN_BONUS if won else -LOSS_PENALTY
+        # Terminal rewards, same in every phase (see WIN_BONUS for the order).
+        if done and won:
+            steps_left = 0 if self.max_steps is None else max(0, self.max_steps - self.steps)
+            reward += WIN_BONUS + SURVIVAL_BONUS * steps_left
+        elif done:
+            reward -= LOSS_PENALTY + self.survival_paid
+        elif truncated and not self.is_largest():
+            reward -= self.survival_paid
 
         self.prev = now
         return reward, terms

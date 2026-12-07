@@ -68,6 +68,9 @@ class PlayerScalars(BaseModel):
     # Gold is a bigint in the engine; serialized as a decimal string.
     gold: str
     troops: float
+    # The engine's troop cap for this player (Config.maxTroops). None in
+    # snapshots written before it was recorded.
+    maxTroops: float | None = None
 
 
 class UnitSnapshot(BaseModel):

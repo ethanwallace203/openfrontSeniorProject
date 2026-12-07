@@ -105,6 +105,8 @@ CURRICULUM: list[tuple[str, int | str]] = [
     ("Hard", "default"),
 ]
 PROMOTE_WIN_RATE = 0.6
+# Bump when env.py's reward changes, so best.pt's score starts over.
+REWARD_VERSION = 2
 PROMOTE_WINDOW = 40
 
 # PPO. Each round's steps are reused for up to PPO_EPOCHS passes, in
@@ -624,6 +626,7 @@ def run_episode(
     ``steps`` before ending."""
     TIMES.clear()
     options = None if stage is None else {"difficulty": stage[0], "nations": stage[1]}
+    env.max_steps = steps  # the step-cap and win rewards need it
     with timed("engine"):
         env.reset(seed=seed, options=options)
     agent.reset(env.game.header)
@@ -693,10 +696,7 @@ class WorkerError:
 
 def _is_largest(env: OpenFrontEnv) -> bool:
     """Whether the agent owns the most tiles of any player (ties count)."""
-    players = env.game.tick.players
-    mine = next((p.numTilesOwned for p in players if p.smallID == env.viewer), 0)
-    others = [p.numTilesOwned for p in players if p.smallID != env.viewer]
-    return mine > 0 and mine >= max(others, default=0)
+    return env.is_largest()
 
 
 def _game_worker(config: GameConfig, tasks, results) -> None:
@@ -890,6 +890,13 @@ def main():
 
     cfg = metadata.training_config
     start = int(cfg.get("rl_episodes", 0))
+    # Scores from a different reward version aren't comparable (the troop
+    # reserve and terminal rewards of version 2 score games differently),
+    # so best.pt starts over then, as it does at a new curriculum level.
+    if cfg.get("rl_reward_version") != REWARD_VERSION:
+        cfg.pop("rl_best_score", None)
+        cfg["rl_recent_rewards"] = []
+        cfg["rl_reward_version"] = REWARD_VERSION
     best_score = float(cfg.get("rl_best_score", float("-inf")))
     recent = deque(cfg.get("rl_recent_rewards", []), maxlen=WINDOW)
     curriculum = Curriculum(
