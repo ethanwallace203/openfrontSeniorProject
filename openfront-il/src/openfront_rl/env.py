@@ -26,10 +26,31 @@ PHASE_WEIGHTS = {
     3: dict(tiles=0.3, gold_spent=0.05, gold_growth=0.1, allies=0.1, army=0.2,  enemy_damage=1.0,  kills=2.0),
 }
 
-WIN_BONUS = 1.0         # same in every phase
-LOSS_PENALTY = 0.5      # eliminated, or someone else won
+# Terminal rewards, same in every phase. Sized against a whole game's growth
+# rewards (+10 to +80 per game measured): at 1.0 / 0.5 they were noise, and
+# the agent learned to spam attacks for growth and die (80 losses of 80).
+WIN_BONUS = 30.0
+LOSS_PENALTY = 10.0     # eliminated, or someone else won
 
-IDLE_LIMIT = 15         # noops in a row allowed before punishing
+# Per step the agent is still alive, so dying at step 66 scores worse than
+# dying at step 873 even before it can win.
+SURVIVAL_BONUS = 0.02
+
+# Troops sent per attack/boat, as a fraction of the troops the agent had.
+# Sending up to SEND_TARGET is free; each 1.0 of fraction beyond it costs
+# SEND_COST (all troops: -0.7). Troop regrowth peaks with the army around
+# 42% of its maximum, so staying near 30% per attack keeps it regrowing
+# fast. It's a cost, not a ban: a big attack that kills an enemy or takes
+# a lot of land earns more than it costs (enemy_damage, kills, tiles).
+SEND_TARGET = 0.30
+SEND_COST = 1.0
+_SEND_ACTIONS = ("attack", "boat")
+
+# Largest relative change (tiles, gold, troops, enemy tiles) one step can
+# count: 1.0 = doubling. See _reward's rel().
+REL_CAP = 1.0
+
+IDLE_LIMIT = 15        # noops in a row allowed before punishing
 IDLE_COST = 0.02        # penalty per noop beyond the limit
 IDLE_COST_CAP = 20      # stop growing the penalty after this many extra noops
 
@@ -45,9 +66,14 @@ class OpenFrontEnv(gym.Env):
     whole-map work, so doing it here too would double its cost every step."""
 
     def __init__(self, map="Onion", bots=4, ticks_per_step=10, cell_factor=8,
-                 encode_observations=True):
+                 encode_observations=True, difficulty="Medium", nations=None):
         self.game = LiveGame()
         self.map, self.bots = map, bots
+        # Opponent strength. reset(options={"difficulty": ..., "nations": ...})
+        # overrides them for that game and the ones after it. nations: a
+        # count, "default", "disabled", or None (the engine's default).
+        self.difficulty, self.nations = difficulty, nations
+        self.send_fraction = 0.0
         self.ticks_per_step = ticks_per_step
         self.cell_factor = cell_factor
         self.encode_observations = encode_observations
@@ -56,8 +82,12 @@ class OpenFrontEnv(gym.Env):
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
+        if options:
+            self.difficulty = options.get("difficulty", self.difficulty)
+            self.nations = options.get("nations", self.nations)
         self.game.reset(map=self.map, bots=self.bots,
                         seed=None if seed is None else str(seed),
+                        difficulty=self.difficulty, nations=self.nations,
                         snapshot_every=self.ticks_per_step)
         self.viewer = self.game.agent.smallID
 
@@ -74,6 +104,7 @@ class OpenFrontEnv(gym.Env):
     def step(self, intent):  # intent: dict from decode_action, or None
         # Idle counter: consecutive steps with no action. Any action resets it.
         self.idle_streak = self.idle_streak + 1 if intent is None else 0
+        self.send_fraction = self._send_fraction(intent)
 
         self.game.step([intent] if intent else [], self.ticks_per_step)
         done = self.game.is_done
@@ -98,6 +129,16 @@ class OpenFrontEnv(gym.Env):
                 "legal_actions": mask, "legality": legality}
 
     # ------------------------------------------------------------------ state
+
+    def _send_fraction(self, intent):
+        """Fraction of the agent's troops an attack/boat intent sends; 0 for
+        anything else, or when the amount is left to the engine (None)."""
+        if not intent or intent.get("type") not in _SEND_ACTIONS:
+            return 0.0
+        sent, agent = intent.get("troops"), self.game.agent
+        if sent is None or agent is None or agent.troops <= 0:
+            return 0.0
+        return min(float(sent) / float(agent.troops), 1.0)
 
     def _stats(self):
         """Snapshot of the numbers the reward compares from step to step."""
@@ -150,11 +191,16 @@ class OpenFrontEnv(gym.Env):
         self._update_phase()
 
         def rel(a, b):
-            """Relative change; 0 when there's nothing to grow from. Gold
-            starts every game at 0, so dividing by max(b, 1) turned the first
-            income (0 -> 1000) into a +1000 term (+500 reward) that dwarfed
-            every other step of the game, won or lost."""
-            return (a - b) / max(b, 1.0) if b > 0 else 0.0
+            """Relative change, capped at +/-REL_CAP; 0 when there's nothing
+            to grow from. Gold starts every game at 0, so dividing by
+            max(b, 1) turned the first income (0 -> 1000) into a +1000 term
+            (+500 reward). Small bases spike the same way: measured, a kill
+            at 158 troops took the army to ~1.25M in one step, a +7914 army
+            term (+3958 reward) that outweighed the rest of the game. Real
+            growth stays under the cap; kills have their own term."""
+            if b <= 0:
+                return 0.0
+            return max(-REL_CAP, min(REL_CAP, (a - b) / b))
 
         terms = {
             "tiles": rel(now["tiles"], prev["tiles"]),
@@ -173,6 +219,17 @@ class OpenFrontEnv(gym.Env):
         if self.idle_streak > IDLE_LIMIT:
             extra = min(self.idle_streak - IDLE_LIMIT, IDLE_COST_CAP)
             reward -= IDLE_COST * extra
+
+        # Oversized attacks: free up to SEND_TARGET, a cost beyond it.
+        oversend = max(0.0, self.send_fraction - SEND_TARGET)
+        terms["oversend"] = oversend
+        reward -= SEND_COST * oversend
+
+        # Staying alive (ended games get the terminal reward instead).
+        alive = self.game.agent is not None and not done
+        terms["alive"] = float(alive)
+        if alive:
+            reward += SURVIVAL_BONUS
 
         # Same terminal reward in every phase.
         if done:

@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import sys
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -262,6 +263,56 @@ def test_ppo_update_skips_empty_games() -> None:
 def test_value_head_is_saved_beside_its_policy_checkpoint() -> None:
     assert rl_train.value_path(Path("runs/latest.pt")) == Path("runs/latest_value.pt")
     assert rl_train.value_path(Path("runs/best.pt")) == Path("runs/best_value.pt")
+
+
+def _small_curriculum(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rl_train, "CURRICULUM", [("Easy", 1), ("Medium", "default"), ("Hard", "default")])
+    monkeypatch.setattr(rl_train, "PROMOTE_WINDOW", 4)
+    monkeypatch.setattr(rl_train, "PROMOTE_WIN_RATE", 0.5)
+
+
+def test_curriculum_waits_for_a_full_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    _small_curriculum(monkeypatch)
+    curriculum = rl_train.Curriculum()
+    assert not curriculum.record([True, True, True])  # 3 of 3, but only 3 games
+    assert curriculum.level == 0
+    assert curriculum.record([True])  # 4 of 4
+    assert curriculum.level == 1
+    assert curriculum.stage == ("Medium", "default")
+    assert curriculum.results == []  # the record starts over at the new level
+
+
+def test_curriculum_judges_only_the_most_recent_games(monkeypatch: pytest.MonkeyPatch) -> None:
+    _small_curriculum(monkeypatch)
+    curriculum = rl_train.Curriculum()
+    assert not curriculum.record([False, False, False, False])  # 0 of 4
+    assert not curriculum.record([True])  # last 4: 1 win
+    assert curriculum.record([True])  # last 4: 2 wins = 50%
+    assert curriculum.level == 1
+
+
+def test_curriculum_stays_on_its_last_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    _small_curriculum(monkeypatch)
+    curriculum = rl_train.Curriculum(level=2)
+    assert not curriculum.record([True] * 8)
+    assert curriculum.level == 2
+    assert curriculum.is_last
+
+
+@pytest.mark.parametrize(
+    ("won", "largest", "succeeded"),
+    [
+        (True, False, True),
+        (False, True, False),  # lost, even if it was big at the end
+        (None, True, True),  # step cap as the largest player
+        (None, False, False),
+    ],
+)
+def test_what_counts_as_a_success(won: bool | None, largest: bool, succeeded: bool) -> None:
+    result = rl_train.EpisodeResult(
+        seed=0, records=[], counts=Counter(), won=won, tiles=0, gold=0.0, largest=largest
+    )
+    assert result.succeeded is succeeded
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")

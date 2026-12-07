@@ -83,6 +83,30 @@ GAMMA = 0.99
 NOOP_PENALTY = 3.5
 MAP, BOTS = "Onion", 4
 
+# Opponent strength, as a curriculum of (difficulty, nations) levels. On
+# Medium with Onion's own 3 nations the imitation model lost 80 games of 80,
+# which leaves PPO nothing to contrast: no win ever happens, so the win bonus
+# never teaches anything. So start where it can succeed sometimes and move up
+# a level automatically once it succeeds (EpisodeResult.succeeded: a win, or
+# the step cap as the largest player) in PROMOTE_WIN_RATE of the last
+# PROMOTE_WINDOW games at the current one. Difficulty is Easy / Medium /
+# Hard / Impossible; nations is a count, "default" (the map's own: 3 on
+# Onion) or "disabled". The level is saved in the checkpoint, so a restart
+# resumes it.
+# Measured with the imitation model: even one Easy nation snowballs on Onion
+# (with the agent idle it killed all 4 bots, 79k tiles, by step 366; the
+# imitation model lost 4 of 4), while against bots alone it lost 2 of 4,
+# idled to the step cap once and held 64% of the map at the cap once.
+CURRICULUM: list[tuple[str, int | str]] = [
+    ("Easy", "disabled"),
+    ("Easy", 1),
+    ("Easy", "default"),
+    ("Medium", "default"),
+    ("Hard", "default"),
+]
+PROMOTE_WIN_RATE = 0.6
+PROMOTE_WINDOW = 40
+
 # PPO. Each round's steps are reused for up to PPO_EPOCHS passes, in
 # minibatches of PPO_MINIBATCH steps (each processed UPDATE_BATCH at a time),
 # with the policy's step size held in check by clipping the probability
@@ -588,12 +612,20 @@ def ppo_update(
 
 # ---------------------------------------------------------------- playing games
 
-def run_episode(env: OpenFrontEnv, agent: PolicyAgent, seed: int, steps: int = STEPS_PER_EPISODE):
-    """Plays one game. Returns (records, counts, won): ``won`` is None when
-    the game hit ``steps`` before ending."""
+def run_episode(
+    env: OpenFrontEnv,
+    agent: PolicyAgent,
+    seed: int,
+    steps: int = STEPS_PER_EPISODE,
+    stage: tuple[str, int | str] | None = None,
+):
+    """Plays one game, against ``stage``'s (difficulty, nations) if given.
+    Returns (records, counts, won): ``won`` is None when the game hit
+    ``steps`` before ending."""
     TIMES.clear()
+    options = None if stage is None else {"difficulty": stage[0], "nations": stage[1]}
     with timed("engine"):
-        env.reset(seed=seed)
+        env.reset(seed=seed, options=options)
     agent.reset(env.game.header)
     records: list[StepRecord] = []
     counts: Counter[str] = Counter()
@@ -636,6 +668,14 @@ class EpisodeResult:
     tiles: int
     gold: float
     times: dict[str, float] = field(default_factory=dict)
+    largest: bool = False   # owned the most tiles of anyone when it ended
+
+    @property
+    def succeeded(self) -> bool:
+        """What the curriculum counts: a win, or reaching the step cap as the
+        largest player. A strong game can run out of steps before anyone owns
+        enough land to win (measured: 64% of Onion at the cap)."""
+        return self.won is True or (self.won is None and self.largest)
 
     @property
     def steps(self) -> int:
@@ -651,10 +691,19 @@ class WorkerError:
     traceback: str
 
 
+def _is_largest(env: OpenFrontEnv) -> bool:
+    """Whether the agent owns the most tiles of any player (ties count)."""
+    players = env.game.tick.players
+    mine = next((p.numTilesOwned for p in players if p.smallID == env.viewer), 0)
+    others = [p.numTilesOwned for p in players if p.smallID != env.viewer]
+    return mine > 0 and mine >= max(others, default=0)
+
+
 def _game_worker(config: GameConfig, tasks, results) -> None:
     """One worker process: its own game engine and its own copy of the
-    policy. Each task is (weights, seed): load the weights, play one game,
-    send back its records. ``None`` ends the worker."""
+    policy. Each task is (weights, seed, stage): load the weights, play one
+    game against the curriculum stage's opponents, send back its records.
+    ``None`` ends the worker."""
     torch.set_num_threads(config.threads)
     env = None
     try:
@@ -669,9 +718,9 @@ def _game_worker(config: GameConfig, tasks, results) -> None:
             encode_observations=False,
         )
         while (task := tasks.get()) is not None:
-            weights, seed = task
+            weights, seed, stage = task
             policy.load_state_dict(weights)
-            records, counts, won = run_episode(env, agent, seed, config.steps_per_episode)
+            records, counts, won = run_episode(env, agent, seed, config.steps_per_episode, stage)
             results.put(
                 EpisodeResult(
                     seed=seed,
@@ -681,6 +730,7 @@ def _game_worker(config: GameConfig, tasks, results) -> None:
                     tiles=int(env.prev["tiles"]),
                     gold=float(env.prev["gold"]),
                     times=dict(TIMES),
+                    largest=_is_largest(env),
                 )
             )
     except Exception:
@@ -709,9 +759,14 @@ class GamePool:
         for worker in self.workers:
             worker.start()
 
-    def play(self, weights: dict[str, torch.Tensor], seeds: Sequence[int]) -> list[EpisodeResult]:
+    def play(
+        self,
+        weights: dict[str, torch.Tensor],
+        seeds: Sequence[int],
+        stage: tuple[str, int | str] | None = None,
+    ) -> list[EpisodeResult]:
         for seed in seeds:
-            self.tasks.put((weights, seed))
+            self.tasks.put((weights, seed, stage))
         results: list[EpisodeResult] = []
         while len(results) < len(seeds):
             try:
@@ -758,6 +813,44 @@ def timing_report(results: Sequence[EpisodeResult], play_seconds: float, update_
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- curriculum
+
+@dataclass
+class Curriculum:
+    """Which CURRICULUM level the games are played at, and the record of
+    successes (EpisodeResult.succeeded) at that level. Moves up a level once
+    the last PROMOTE_WINDOW games there succeeded at PROMOTE_WIN_RATE or
+    better; the record starts over at each new level."""
+    level: int = 0
+    results: list[bool] = field(default_factory=list)
+
+    @property
+    def stage(self) -> tuple[str, int | str]:
+        return CURRICULUM[self.level]
+
+    @property
+    def is_last(self) -> bool:
+        return self.level == len(CURRICULUM) - 1
+
+    def record(self, wins: Sequence[bool]) -> bool:
+        """Adds a round's results. Returns True if that earned a promotion."""
+        self.results = (self.results + list(wins))[-PROMOTE_WINDOW:]
+        ready = len(self.results) == PROMOTE_WINDOW
+        if ready and not self.is_last and sum(self.results) / PROMOTE_WINDOW >= PROMOTE_WIN_RATE:
+            self.level += 1
+            self.results = []
+            return True
+        return False
+
+    def describe(self) -> str:
+        difficulty, nations = self.stage
+        return (
+            f"level {self.level + 1}/{len(CURRICULUM)} ({difficulty}, nations={nations}) | "
+            f"succeeded in {sum(self.results)} of the last {len(self.results)} "
+            f"(promote at {PROMOTE_WIN_RATE:.0%} of {PROMOTE_WINDOW})"
+        )
+
+
 # ---------------------------------------------------------------- main
 
 def save_atomic(path, policy, metadata, value_head: ValueHead | None = None):
@@ -799,10 +892,15 @@ def main():
     start = int(cfg.get("rl_episodes", 0))
     best_score = float(cfg.get("rl_best_score", float("-inf")))
     recent = deque(cfg.get("rl_recent_rewards", []), maxlen=WINDOW)
+    curriculum = Curriculum(
+        level=min(int(cfg.get("rl_level", 0)), len(CURRICULUM) - 1),
+        results=list(cfg.get("rl_level_results", [])),
+    )
     print(
         f"loaded {start_path.name}, starting at RL game {start}: {NUM_GAMES} games at a time, "
         f"playing on {ROLLOUT_DEVICE}, updating on {DEVICE} (batch {UPDATE_BATCH})"
     )
+    print(f"curriculum: {curriculum.describe()}")
 
     config = GameConfig(
         start_path=start_path,
@@ -818,11 +916,13 @@ def main():
         for first in range(start, start + EPISODES, NUM_GAMES):
             weights = {name: value.detach().cpu() for name, value in policy.state_dict().items()}
             play_start = time.perf_counter()
-            results = pool.play(weights, range(first, first + NUM_GAMES))
+            results = pool.play(weights, range(first, first + NUM_GAMES), curriculum.stage)
             play_seconds = time.perf_counter() - play_start
 
             for result in results:
                 outcome = {True: "won", False: "lost", None: "step cap"}[result.won]
+                if result.won is None and result.largest:
+                    outcome += " (largest)"
                 print(
                     f"episode {result.seed}: {outcome} | {len(result.records)} decisions "
                     f"| total reward {result.total_reward:+.3f} | tiles {result.tiles} "
@@ -856,11 +956,34 @@ def main():
             cfg["rl_episodes"] = first + NUM_GAMES
             cfg["rl_recent_rewards"] = list(recent)
 
+            passed_level = curriculum.level
+            promoted = curriculum.record([result.succeeded for result in results])
+            if promoted:
+                # Rewards at the new level aren't comparable to the old one's
+                # (harder opponents score less), so best.pt starts over there.
+                best_score = float("-inf")
+                recent.clear()
+                cfg.pop("rl_best_score", None)
+                cfg["rl_recent_rewards"] = []
+            cfg["rl_level"] = curriculum.level
+            cfg["rl_level_results"] = list(curriculum.results)
+            print(f"  curriculum: {curriculum.describe()}")
+
             save_atomic(LATEST_PATH, policy, metadata, value_head)
             print("  saved latest.pt")
-            if improved:
+            if improved and not promoted:
                 save_atomic(BEST_PATH, policy, metadata, value_head)
                 print(f"  new best (avg of last {WINDOW} = {best_score:+.3f}) -> best.pt")
+            if promoted:
+                # Keep the model that passed each level: best.pt is about to
+                # be overwritten by the next level's best.
+                passed_path = CHECKPOINT_DIR / f"passed_level{passed_level + 1}.pt"
+                save_atomic(passed_path, policy, metadata, value_head)
+                print(
+                    f"  PROMOTED: passed level {passed_level + 1}, now "
+                    f"{curriculum.stage[0]} with nations={curriculum.stage[1]} "
+                    f"(saved {passed_path.name})"
+                )
     finally:
         pool.close()
 
