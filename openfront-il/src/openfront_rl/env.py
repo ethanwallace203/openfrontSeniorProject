@@ -39,11 +39,18 @@ _IS_LAND_BIT = 7        # terrain byte layout, same as observation_encoder
 
 
 class OpenFrontEnv(gym.Env):
-    def __init__(self, map="Onion", bots=4, ticks_per_step=10, cell_factor=8):
+    """``encode_observations=False``: reset/step return ``None`` instead of an
+    encoded observation. For callers that encode the tick themselves (as
+    rl_train.py does through PolicyAgent.build_inputs) — encoding is
+    whole-map work, so doing it here too would double its cost every step."""
+
+    def __init__(self, map="Onion", bots=4, ticks_per_step=10, cell_factor=8,
+                 encode_observations=True):
         self.game = LiveGame()
         self.map, self.bots = map, bots
         self.ticks_per_step = ticks_per_step
         self.cell_factor = cell_factor
+        self.encode_observations = encode_observations
         self.phase = 1
         self.idle_streak = 0
 
@@ -62,7 +69,7 @@ class OpenFrontEnv(gym.Env):
         self.phase = 1
         self.idle_streak = 0
         self.prev = self._stats()
-        return self._observe(), {}
+        return (self._observe() if self.encode_observations else None), {}
 
     def step(self, intent):  # intent: dict from decode_action, or None
         # Idle counter: consecutive steps with no action. Any action resets it.
@@ -72,7 +79,8 @@ class OpenFrontEnv(gym.Env):
         done = self.game.is_done
         won = self.game.agent_won
         reward, terms = self._reward(done, won)
-        obs = None if not self.game.agent_alive else self._observe()
+        observe = self.encode_observations and self.game.agent_alive
+        obs = self._observe() if observe else None
         info = {"won": won, "phase": self.phase,
                 "idle_streak": self.idle_streak, "reward_terms": terms}
         return obs, reward, done, False, info
@@ -141,8 +149,12 @@ class OpenFrontEnv(gym.Env):
         now, prev = self._stats(), self.prev
         self._update_phase()
 
-        def rel(a, b):  # relative change
-            return (a - b) / max(b, 1.0)
+        def rel(a, b):
+            """Relative change; 0 when there's nothing to grow from. Gold
+            starts every game at 0, so dividing by max(b, 1) turned the first
+            income (0 -> 1000) into a +1000 term (+500 reward) that dwarfed
+            every other step of the game, won or lost."""
+            return (a - b) / max(b, 1.0) if b > 0 else 0.0
 
         terms = {
             "tiles": rel(now["tiles"], prev["tiles"]),

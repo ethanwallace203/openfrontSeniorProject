@@ -358,6 +358,24 @@ def tile_target_rule(action_type: int, unit_type: int) -> str:
     return "none"
 
 
+def has_tile_target(spatial: np.ndarray, action_type: int, unit_type: int) -> bool:
+    """Exactly ``encode_tile_target_mask(spatial, action_type, unit_type).any()``,
+    without building the mask — for callers that only ask whether an action
+    has anywhere to go (play-time legality runs this every step).
+
+    The Port rule is the one that matters: its mask grows your coast by
+    ``PORT_SHORE_RADIUS`` tiles (20 full-map passes), but it's non-empty
+    exactly when you own a shore tile — that tile is your own territory
+    within radius 0 of your own coast."""
+    rule = tile_target_rule(action_type, unit_type)
+    if rule == "none":
+        return False
+    if rule == "port":
+        mine = spatial_channel(spatial, "owned_by_viewer")
+        return bool((mine & spatial_channel(spatial, "is_shoreline")).any())
+    return bool(encode_tile_target_mask(spatial, action_type, unit_type).any())
+
+
 def encode_tile_target_mask(spatial: np.ndarray, action_type: int, unit_type: int) -> np.ndarray:
     """``(H, W)`` bool mask of tiles that are plausible targets for
     ``action_type`` (with ``unit_type`` for ``build_unit``), derived from

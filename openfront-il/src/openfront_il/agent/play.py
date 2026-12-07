@@ -40,6 +40,7 @@ from openfront_il.features.action_encoder import (
     encode_legality_mask,
     encode_player_target_mask,
     encode_tile_target_mask,
+    has_tile_target,
 )
 from openfront_il.features.observation_encoder import (
     SPATIAL_CHANNELS,
@@ -200,7 +201,7 @@ def buildable_unit_mask(
     build = _ACTION_INDEX["build_unit"]
     mask = decoder.encode_unit_type_mask(legality)
     for unit in np.flatnonzero(mask):
-        if not encode_tile_target_mask(spatial, build, int(unit)).any():
+        if not has_tile_target(spatial, build, int(unit)):
             mask[unit] = False
     return mask
 
@@ -337,7 +338,7 @@ class PolicyAgent:
         if mask[boat] and (
             boats_at_sea >= MAX_BOATS_AT_SEA
             or not has_coast(inputs.spatial)
-            or not encode_tile_target_mask(inputs.spatial, boat, 0).any()
+            or not has_tile_target(inputs.spatial, boat, 0)
         ):
             mask[boat] = False
 
