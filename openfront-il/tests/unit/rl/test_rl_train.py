@@ -299,6 +299,13 @@ def test_curriculum_stays_on_its_last_level(monkeypatch: pytest.MonkeyPatch) -> 
     assert curriculum.is_last
 
 
+def test_harder_levels_get_longer_games(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rl_train, "STEPS_BY_DIFFICULTY", {"Hard": 3000})
+    assert rl_train.steps_for(("Hard", "default"), 2000) == 3000
+    assert rl_train.steps_for(("Easy", "default"), 2000) == 2000
+    assert rl_train.steps_for(None, 2000) == 2000
+
+
 @pytest.mark.parametrize(
     ("won", "largest", "succeeded"),
     [

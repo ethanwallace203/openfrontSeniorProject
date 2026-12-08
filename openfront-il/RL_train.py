@@ -108,7 +108,15 @@ CURRICULUM: list[tuple[str, int | str]] = [
 ]
 PROMOTE_WIN_RATE = 0.6
 # Bump when env.py's reward changes, so best.pt's score starts over.
-REWARD_VERSION = 3  # 3: diplomacy and building terms
+# 3: diplomacy and building terms. 4: decisive attacks (attack, provoke and
+# nation-kill terms, no idle cost while building up), defense posts by land,
+# reserve cost 1.5, proportional step cap.
+REWARD_VERSION = 4
+# Games against stronger nations take longer to decide: 2000 steps (~33
+# minutes of game time) would cut more good games off at the cap, which
+# then judges them on land alone. Difficulties not listed use
+# STEPS_PER_EPISODE.
+STEPS_BY_DIFFICULTY = {"Medium": 3000, "Hard": 3000}
 PROMOTE_WINDOW = 40
 
 # PPO. Each round's steps are reused for up to PPO_EPOCHS passes, in
@@ -703,6 +711,11 @@ class WorkerError:
     traceback: str
 
 
+def steps_for(stage: tuple[str, int | str] | None, default: int) -> int:
+    """The step cap for a game at ``stage`` (see STEPS_BY_DIFFICULTY)."""
+    return default if stage is None else STEPS_BY_DIFFICULTY.get(stage[0], default)
+
+
 def _is_largest(env: OpenFrontEnv) -> bool:
     """Whether the agent owns the most tiles of any player (ties count)."""
     return env.is_largest()
@@ -729,7 +742,9 @@ def _game_worker(config: GameConfig, tasks, results) -> None:
         while (task := tasks.get()) is not None:
             weights, seed, stage = task
             policy.load_state_dict(weights)
-            records, counts, won = run_episode(env, agent, seed, config.steps_per_episode, stage)
+            records, counts, won = run_episode(
+                env, agent, seed, steps_for(stage, config.steps_per_episode), stage
+            )
             results.put(
                 EpisodeResult(
                     seed=seed,

@@ -26,7 +26,7 @@ BUILDINGS = ("City", "Port", "Factory", "Defense Post", "Missile Silo", "SAM Lau
 _TYPE_NAMES = {"NATION": "nations", "BOT": "tribes", "HUMAN": "humans"}
 
 
-def _attack_targets(tick: Any, viewer: int) -> set[int]:
+def attack_targets(tick: Any, viewer: int) -> set[int]:
     """smallIDs of the players the agent has an attack on (not retreating)."""
     return {
         a.targetSmallID
@@ -59,7 +59,7 @@ class BoardStats:
         stats._alive = {
             p.smallID: p.type for p in tick.players if p.isAlive and p.smallID != viewer
         }
-        stats._attacking = _attack_targets(tick, viewer)
+        stats._attacking = attack_targets(tick, viewer)
         return stats
 
     def observe(self, tick: Any, reserve_cost: float) -> None:
@@ -83,7 +83,7 @@ class BoardStats:
 
         # Eliminations this step. The agent gets the kill if it had an attack
         # on them going into the step or coming out of it.
-        attacking = self._attacking | _attack_targets(tick, self.viewer)
+        attacking = self._attacking | attack_targets(tick, self.viewer)
         still_alive = {p.smallID for p in tick.players if p.isAlive}
         for small_id, kind in list(self._alive.items()):
             if small_id in still_alive:
@@ -93,7 +93,7 @@ class BoardStats:
             if small_id in attacking:
                 self.kills[name] += 1
             del self._alive[small_id]
-        self._attacking = _attack_targets(tick, self.viewer)
+        self._attacking = attack_targets(tick, self.viewer)
 
     def summary(self, tick: Any, gold: float) -> list[str]:
         """Log lines for the game, from the final tick."""

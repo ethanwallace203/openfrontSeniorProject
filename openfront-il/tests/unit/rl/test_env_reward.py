@@ -193,9 +193,14 @@ def test_the_breach_costs_reserve_cost() -> None:
 
 def test_a_big_attack_that_takes_enough_land_still_pays() -> None:
     """The cost is a trade-off, not a ban: doubling territory with an
-    all-in attack is worth more than the reserve cost."""
-    reward = _step(_env(_stats(tiles=100), _stats(tiles=200), reserve_breach=1.0))
-    assert reward > 0
+    attack that dips a third of the way below the line still pays. Sending
+    the whole reserve (army to 0) doesn't, since RESERVE_COST 1.5: an empty
+    army barely regrows and invites the counterattack that loses it all."""
+    def doubling(breach: float) -> float:
+        return _step(_env(_stats(tiles=100), _stats(tiles=200), reserve_breach=breach))
+
+    assert doubling(1 / 3) > 0
+    assert doubling(1.0) < 0
 
 
 # ------------------------------------------------------------ survival and ends
@@ -223,13 +228,27 @@ def test_a_loss_takes_back_the_survival_bonus() -> None:
     assert lost == pytest.approx(-env_module.LOSS_PENALTY - 17.0)
 
 
-def test_step_cap_keeps_the_survival_bonus_only_as_the_largest() -> None:
+def test_step_cap_keeps_the_survival_bonus_in_proportion_to_land() -> None:
+    """48% vs 52% used to lose all of it, the same as 5% vs 80%."""
     paid = 39.98
-    largest = _env(_stats(tiles=5000), _stats(tiles=5000), others_tiles=4000, survival_paid=paid)
-    smaller = _env(_stats(tiles=426), _stats(tiles=426), others_tiles=4000, survival_paid=paid)
     bonus = env_module.SURVIVAL_BONUS
-    assert _step(largest, truncated=True) == pytest.approx(bonus)
-    assert _step(smaller, truncated=True) == pytest.approx(bonus - (paid + bonus))
+    total = paid + bonus  # what it has collected after this step
+
+    def at_cap(mine: int, leader: int) -> float:
+        env = _env(_stats(tiles=mine), _stats(tiles=mine), others_tiles=leader, survival_paid=paid)
+        return _step(env, truncated=True)
+
+    assert at_cap(5000, 4000) == pytest.approx(bonus)  # largest: keeps it all
+    assert at_cap(48, 52) == pytest.approx(bonus - total * (1 - 48 / 52))
+    assert at_cap(5, 80) == pytest.approx(bonus - total * (1 - 5 / 80))
+    assert at_cap(48, 52) > at_cap(5, 80)
+
+
+def test_land_ratio() -> None:
+    assert _env(_stats(), _stats(tiles=30), others_tiles=60).land_ratio() == pytest.approx(0.5)
+    assert _env(_stats(), _stats(tiles=90), others_tiles=60).land_ratio() == 1.0
+    assert _env(_stats(), _stats(tiles=0), others_tiles=60).land_ratio() == 0.0
+    assert _env(_stats(), _stats(tiles=10), others_tiles=0).land_ratio() == 1.0
 
 
 def test_outcomes_are_ordered_win_cap_largest_cap_smaller_loss() -> None:
@@ -270,8 +289,16 @@ def test_asking_a_tribe_for_an_alliance_costs() -> None:
     assert _reward_for(tribe_alliance_asks=1) == pytest.approx(-env_module.TRIBE_ALLIANCE_COST)
 
 
-def test_idle_defense_posts_cost() -> None:
-    assert _reward_for(idle_defense_posts=1) == pytest.approx(-env_module.IDLE_DEFENSE_POST_COST)
+def test_excess_defense_posts_cost() -> None:
+    assert _reward_for(excess_defense_posts=2) == pytest.approx(
+        -2 * env_module.EXCESS_DEFENSE_POST_COST
+    )
+
+
+def test_attack_terms() -> None:
+    assert _reward_for(attacks_sent=1) == pytest.approx(-env_module.ATTACK_COST)
+    assert _reward_for(provocation=0.5) == pytest.approx(-0.5 * env_module.PROVOKE_COST)
+    assert _reward_for(nations_killed=1) == pytest.approx(env_module.NATION_KILL_BONUS)
 
 
 def test_the_first_cheap_cities_pay_the_most() -> None:
@@ -295,20 +322,45 @@ def _unit(uid: int, kind: str, owner: int = 1, building: bool = True) -> SimpleN
     return SimpleNamespace(id=uid, type=kind, ownerSmallID=owner, isUnderConstruction=building)
 
 
-def _events_env(after_units, after_attacks=(), before_attacks=()):
+def _p(pid: str, small_id: int, kind: str, *, tiles: int = 100, troops: float = 10_000.0,
+       alive: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(id=pid, smallID=small_id, type=kind, numTilesOwned=tiles,
+                           troops=troops, isAlive=alive)
+
+
+def _players(**overrides: SimpleNamespace) -> list[SimpleNamespace]:
+    players = {
+        "me": _p("me", 1, "HUMAN"),
+        "tribe": _p("tribe", 2, "BOT"),
+        "nation": _p("nation", 3, "NATION"),
+    }
+    players.update(overrides)
+    return list(players.values())
+
+
+def _attack(target: int, attacker: int = 1) -> SimpleNamespace:
+    return SimpleNamespace(attackerSmallID=attacker, targetSmallID=target, retreating=False)
+
+
+def _events_env(after_units, after_attacks=(), before_attacks=(), *, before_players=None,
+                after_players=None, land_tiles=1000, before_units=None):
     env = OpenFrontEnv.__new__(OpenFrontEnv)
     env.viewer = 1
-    players = [
-        SimpleNamespace(id="me", smallID=1, type="HUMAN"),
-        SimpleNamespace(id="tribe", smallID=2, type="BOT"),
-        SimpleNamespace(id="nation", smallID=3, type="NATION"),
-    ]
+    env.land_tiles = land_tiles
     before = SimpleNamespace(
-        players=players, units=[_unit(1, "City")], attacks=list(before_attacks)
+        players=before_players or _players(),
+        units=[_unit(1, "City")] if before_units is None else list(before_units),
+        attacks=list(before_attacks),
     )
-    after = SimpleNamespace(players=players, units=list(after_units), attacks=list(after_attacks))
+    after = SimpleNamespace(players=after_players or _players(), units=list(after_units),
+                            attacks=list(after_attacks))
     env.game = SimpleNamespace(tick=after)
     return env, before
+
+
+def _events_for(intent, **kwargs):
+    env, before = _events_env([], **kwargs)
+    return env._events(intent, before, env._own_unit_ids(before))
 
 
 def test_events_from_intents() -> None:
@@ -347,15 +399,105 @@ def test_events_count_only_new_buildings_it_started() -> None:
         _unit(2, "City"),  # new, under construction: built
         _unit(3, "City", building=False),  # new but finished: captured
         _unit(4, "City", owner=3),  # someone else's
-        _unit(5, "Defense Post"),  # new, nobody attacking
     ]
     env, before = _events_env(units)
     events = env._events(None, before, env._own_unit_ids(before))
     assert events["cities_built"] == 1
-    assert events["idle_defense_posts"] == 1
 
 
-def test_a_defense_post_under_attack_is_free() -> None:
-    incoming = [SimpleNamespace(attackerSmallID=3, targetSmallID=1, retreating=False)]
-    env, before = _events_env([_unit(5, "Defense Post")], before_attacks=incoming)
-    assert env._events(None, before, env._own_unit_ids(before))["idle_defense_posts"] == 0
+def _posts_events(old_posts: int, new_posts: int, share: float, *, attacked: bool = False):
+    """Own defense posts: ``old_posts`` it had, ``new_posts`` started this
+    step, owning ``share`` of a 1000-tile map."""
+    old = [_unit(100 + i, "Defense Post", building=False) for i in range(old_posts)]
+    new = [_unit(200 + i, "Defense Post") for i in range(new_posts)]
+    players = _players(me=_p("me", 1, "HUMAN", tiles=int(share * 1000)))
+    incoming = [_attack(1, attacker=3)] if attacked else []
+    env, before = _events_env(old + new, before_attacks=incoming, before_units=old,
+                              before_players=players, after_players=players)
+    return env._events(None, before, env._own_unit_ids(before))
+
+
+def test_defense_posts_are_free_up_to_one_per_share_of_the_map() -> None:
+    # 20% of the map: 4 posts allowed.
+    assert _posts_events(3, 1, 0.20)["excess_defense_posts"] == 0
+    assert _posts_events(3, 2, 0.20)["excess_defense_posts"] == 1
+    assert _posts_events(10, 1, 0.20)["excess_defense_posts"] == 1  # only the new one
+    assert _posts_events(10, 0, 0.20)["excess_defense_posts"] == 0  # owning isn't charged
+    # A small empire still gets one.
+    assert _posts_events(0, 1, 0.01)["excess_defense_posts"] == 0
+
+
+def test_being_under_attack_no_longer_excuses_extra_posts() -> None:
+    """Measured: 26-39 posts a game when any incoming attack made them free."""
+    assert _posts_events(10, 1, 0.20, attacked=True)["excess_defense_posts"] == 1
+
+
+def test_every_attack_and_boat_is_counted() -> None:
+    assert _events_for({"type": "attack", "targetID": "tribe", "troops": 1.0})["attacks_sent"] == 1
+    assert _events_for({"type": "boat", "troops": 1.0})["attacks_sent"] == 1
+    assert _events_for({"type": "donate_troops", "troops": 1.0})["attacks_sent"] == 0
+
+
+def test_a_token_attack_on_a_nation_is_a_provocation() -> None:
+    # The nation has 10k troops: 5k (PROVOKE_RATIO) or more is free.
+    def provocation(target: str, troops: float | None) -> float:
+        intent = {"type": "attack", "targetID": target, "troops": troops}
+        return _events_for(intent)["provocation"]
+
+    assert provocation("nation", 5_000.0) == 0.0
+    assert provocation("nation", 9_000.0) == 0.0
+    assert provocation("nation", 1_000.0) == pytest.approx(0.8)
+    assert provocation("nation", 0.0) == pytest.approx(1.0)
+    assert provocation("tribe", 100.0) == 0.0  # tribes don't count
+    assert provocation(None, 100.0) == 0.0  # terra nullius
+    assert provocation("nation", None) == 0.0  # the engine's default amount
+
+
+def test_a_provocation_counts_only_the_troops_it_has() -> None:
+    poor = _players(me=_p("me", 1, "HUMAN", troops=1_000.0))
+    intent = {"type": "attack", "targetID": "nation", "troops": 50_000.0}
+    assert _events_for(intent, before_players=poor)["provocation"] == pytest.approx(0.8)
+
+
+def test_killing_a_nation_needs_an_attack_on_it() -> None:
+    dead = _players(nation=_p("nation", 3, "NATION", tiles=0, alive=False),
+                    tribe=_p("tribe", 2, "BOT", tiles=0, alive=False))
+    attacking = [_attack(3), _attack(2)]
+    assert _events_for(None, before_attacks=attacking, after_players=dead)["nations_killed"] == 1
+    assert _events_for(None, after_attacks=attacking, after_players=dead)["nations_killed"] == 1
+    assert _events_for(None, after_players=dead)["nations_killed"] == 0  # someone else did it
+    assert _events_for(None, before_attacks=attacking)["nations_killed"] == 0  # still alive
+
+
+# ------------------------------------------------------------------- idle cost
+
+
+def _idle_env(troops: float, max_troops: float | None, streak: int) -> OpenFrontEnv:
+    env = _env(_stats(), _stats(), troops=troops, max_troops=max_troops)
+    env.idle_streak = streak
+    return env
+
+
+def test_waiting_to_build_up_is_not_idling() -> None:
+    line = env_module.BUILDUP_LEVEL * MAX_TROOPS
+    assert _idle_env(line - 1, MAX_TROOPS, 0)._building_up()
+    assert not _idle_env(line, MAX_TROOPS, 0)._building_up()
+    assert not _idle_env(1.0, None, 0)._building_up()  # no engine cap: treat as idle
+
+
+def test_step_resets_the_idle_streak_while_building_up() -> None:
+    def streak_after(troops: float) -> int:
+        env = _idle_env(troops, MAX_TROOPS, 20)
+        env.game.step = lambda *_: None
+        env.ticks_per_step = 10
+        env.encode_observations = False
+        env._reward = lambda *_: (0.0, {})  # type: ignore[method-assign]
+        env._events = lambda *_: env_module._no_events()  # type: ignore[method-assign]
+        env.game.tick.units = []
+        env.game.is_done, env.game.agent_won, env.game.agent_alive = False, None, True
+        env.board = SimpleNamespace(observe=lambda *_: None)
+        env.step(None)
+        return env.idle_streak
+
+    assert streak_after(0.2 * MAX_TROOPS) == 0
+    assert streak_after(0.9 * MAX_TROOPS) == 21

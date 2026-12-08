@@ -10,7 +10,7 @@ from openfront_il.features.observation_encoder import (
     encode_observation,
     encode_player_candidates,
 )
-from openfront_rl.board_stats import BoardStats
+from openfront_rl.board_stats import BoardStats, attack_targets
 
 # ---------------------------------------------------------------- reward tuning
 # Every term below is computed in every phase. The phase only changes how much
@@ -45,7 +45,10 @@ PHASE_WEIGHTS = {
 #                   winning early is never worth less than hanging on
 #   loss            -LOSS_PENALTY, and the survival bonus it collected is
 #                   taken back
-#   step cap        keeps the survival bonus only as the largest player
+#   step cap        keeps the survival bonus in proportion to its land
+#                   against the biggest other player's (all of it as the
+#                   largest). All-or-nothing scored 48% vs 52% the same as
+#                   5% vs 80%.
 WIN_BONUS = 30.0
 LOSS_PENALTY = 30.0     # eliminated, or someone else won
 
@@ -64,9 +67,28 @@ SURVIVAL_BONUS = 0.02
 # but a string of attacks that keeps the army drained pays for each one.
 # A cost, not a ban: a big attack that kills an enemy or takes a lot of
 # land earns more than it costs (enemy_damage, kills, tiles).
+# 1.5 from 0.5: at 0.5 a game below the line 81% of the time paid only
+# -23.5 over ~1950 steps, less than the land the attacks took.
 RESERVE = 0.30
-RESERVE_COST = 0.5
+RESERVE_COST = 1.5
 _SEND_ACTIONS = ("attack", "boat")
+
+# Decisive attacks instead of ~1000 small ones a game. Nations only attack
+# when provoked, so a small attack on one takes a sliver of land and starts
+# a war that drains the army for hundreds of steps.
+#   ATTACK_COST     every attack/boat sent: fewer, bigger ones
+#   PROVOKE_COST    an attack on a nation smaller than PROVOKE_RATIO of the
+#                   nation's troops, scaled by how far short it falls (a
+#                   token attack costs nearly all of it). Tribes are free.
+#   NATION_KILL     a nation that died while the agent was attacking it
+#   BUILDUP_LEVEL   noops while the army is below this share of max troops
+#                   don't count toward the idle cost: waiting to build up
+#                   for a big attack is the point, not stalling
+ATTACK_COST = 0.02
+PROVOKE_COST = 1.0
+PROVOKE_RATIO = 0.5
+NATION_KILL_BONUS = 10.0
+BUILDUP_LEVEL = 0.6
 
 # Diplomacy. Breaking an alliance makes the agent a traitor (a defense
 # penalty, and nations turn on it); measured, it sent 15-53 breakAlliance
@@ -82,12 +104,16 @@ _ALLIANCE_ASKS = ("allianceRequest", "allianceExtension")
 # own under construction; captured buildings don't count). Cities raise
 # max troops by 250k per level and the first three are the cheap ones
 # (125k, 250k, 500k; then 1M each, Config.ts unitInfo), so they pay the
-# most. A defense post with no attack coming in is gold that could have
-# been a city.
+# most. Defense posts: one per DEFENSE_POST_SHARE of the map it owns is
+# free, each one started past that costs. Measured with an "only when not
+# under attack" rule instead: 26-39 posts a game (~8M gold, after the 4th
+# each costs 250k), since some attack is almost always coming in, often
+# one it provoked.
 CITY_BONUS_FIRST = 2.0      # each of the first CHEAP_CITIES cities built
 CITY_BONUS_LATER = 0.5      # each city after that
 CHEAP_CITIES = 3
-IDLE_DEFENSE_POST_COST = 1.0
+DEFENSE_POST_SHARE = 0.05
+EXCESS_DEFENSE_POST_COST = 1.0
 
 # Largest relative change (gold, enemy tiles) one step can count: 1.0 =
 # doubling. Tiles and troops use log changes capped at the same doubling,
@@ -106,7 +132,8 @@ _IS_LAND_BIT = 7        # terrain byte layout, same as observation_encoder
 
 def _no_events():
     return {"alliances_broken": 0, "tribe_alliance_asks": 0,
-            "cities_built": 0, "idle_defense_posts": 0}
+            "cities_built": 0, "excess_defense_posts": 0,
+            "attacks_sent": 0, "provocation": 0.0, "nations_killed": 0}
 
 
 class OpenFrontEnv(gym.Env):
@@ -166,8 +193,10 @@ class OpenFrontEnv(gym.Env):
         return (self._observe() if self.encode_observations else None), {}
 
     def step(self, intent):  # intent: dict from decode_action, or None
-        # Idle counter: consecutive steps with no action. Any action resets it.
-        self.idle_streak = self.idle_streak + 1 if intent is None else 0
+        # Idle counter: consecutive steps with no action. Any action resets
+        # it, and so does waiting while the army builds up (BUILDUP_LEVEL).
+        idle = intent is None and not self._building_up()
+        self.idle_streak = self.idle_streak + 1 if idle else 0
         self.reserve_breach = self._reserve_breach(intent)
         before = self.game.tick
         own_units = self._own_unit_ids(before)
@@ -216,21 +245,64 @@ class OpenFrontEnv(gym.Env):
             target = next((p for p in before.players if p.id == recipient), None)
             if target is not None and target.type == "BOT":
                 events["tribe_alliance_asks"] = 1
+        elif kind in _SEND_ACTIONS:
+            events["attacks_sent"] = 1
+            if kind == "attack":
+                events["provocation"] = self._provocation(intent, before)
+
+        tick = self.game.tick
+        events["nations_killed"] = self._nations_killed(before, tick)
 
         # New buildings of its own, still under construction: ones it
         # started, not ones it captured.
-        tick = self.game.tick
-        under_attack = any(a.targetSmallID == self.viewer
-                           for t in (before, tick) for a in t.attacks)
+        me = next((p for p in tick.players if p.smallID == self.viewer), None)
+        share = 0.0 if me is None else me.numTilesOwned / max(self.land_tiles, 1)
+        allowed_posts = max(1, int(share / DEFENSE_POST_SHARE))
+        posts = sum(1 for u in tick.units
+                    if u.ownerSmallID == self.viewer and u.type == "Defense Post")
+        new_posts = 0
         for u in tick.units:
             if (u.ownerSmallID != self.viewer or u.id in own_units_before
                     or not u.isUnderConstruction):
                 continue
             if u.type == "City":
                 events["cities_built"] += 1
-            elif u.type == "Defense Post" and not under_attack:
-                events["idle_defense_posts"] += 1
+            elif u.type == "Defense Post":
+                new_posts += 1
+        events["excess_defense_posts"] = min(new_posts, max(0, posts - allowed_posts))
         return events
+
+    def _provocation(self, intent, before):
+        """How weak an attack on a nation is against the nation's army: 0
+        at PROVOKE_RATIO of its troops or more, up to 1 for a token attack.
+        0 for tribes, terra nullius, or the engine's default amount (None)."""
+        target = next((p for p in before.players if p.id == intent.get("targetID")), None)
+        sent = intent.get("troops")
+        if target is None or target.type != "NATION" or sent is None:
+            return 0.0
+        me = next((p for p in before.players if p.smallID == self.viewer), None)
+        if me is not None:
+            sent = min(float(sent), float(me.troops))  # can't send more than it has
+        enough = PROVOKE_RATIO * float(target.troops)
+        if enough <= 0:
+            return 0.0
+        return max(0.0, 1.0 - float(sent) / enough)
+
+    def _nations_killed(self, before, tick):
+        """Nations that died this step while the agent had an attack on
+        them, going into the step or coming out of it (as board_stats)."""
+        attacking = attack_targets(before, self.viewer) | attack_targets(tick, self.viewer)
+        alive_now = {p.smallID for p in tick.players if p.isAlive}
+        return sum(1 for p in before.players
+                   if p.type == "NATION" and p.isAlive and p.smallID != self.viewer
+                   and p.smallID not in alive_now and p.smallID in attacking)
+
+    def _building_up(self):
+        """Whether the army is below BUILDUP_LEVEL of the engine's max."""
+        agent = self.game.agent
+        if agent is None or not agent.maxTroops:
+            return False
+        return float(agent.troops) < BUILDUP_LEVEL * float(agent.maxTroops)
 
     def _reserve_breach(self, intent):
         """How far below the reserve line (RESERVE of max troops) an
@@ -262,6 +334,16 @@ class OpenFrontEnv(gym.Env):
         mine = next((p.numTilesOwned for p in players if p.smallID == self.viewer), 0)
         others = [p.numTilesOwned for p in players if p.smallID != self.viewer]
         return mine > 0 and mine >= max(others, default=0)
+
+    def land_ratio(self):
+        """The agent's tiles over the biggest other player's, capped at 1
+        (1 as the largest, 0 with no land)."""
+        players = self.game.tick.players
+        mine = next((p.numTilesOwned for p in players if p.smallID == self.viewer), 0)
+        leader = max((p.numTilesOwned for p in players if p.smallID != self.viewer), default=0)
+        if mine <= 0:
+            return 0.0
+        return 1.0 if leader <= 0 else min(1.0, mine / leader)
 
     def _stats(self):
         """Snapshot of the numbers the reward compares from step to step."""
@@ -367,12 +449,17 @@ class OpenFrontEnv(gym.Env):
         reward -= BREAK_ALLIANCE_COST * ev["alliances_broken"]
         reward -= TRIBE_ALLIANCE_COST * ev["tribe_alliance_asks"]
 
-        # Buildings: cities first, no defense posts in peacetime.
+        # Attacks: fewer, bigger ones, no poking nations, finish them off.
+        reward -= ATTACK_COST * ev["attacks_sent"]
+        reward -= PROVOKE_COST * ev["provocation"]
+        reward += NATION_KILL_BONUS * ev["nations_killed"]
+
+        # Buildings: cities first, defense posts only in proportion to land.
         for _ in range(ev["cities_built"]):
             cheap = self.cities_built < CHEAP_CITIES
             reward += CITY_BONUS_FIRST if cheap else CITY_BONUS_LATER
             self.cities_built += 1
-        reward -= IDLE_DEFENSE_POST_COST * ev["idle_defense_posts"]
+        reward -= EXCESS_DEFENSE_POST_COST * ev["excess_defense_posts"]
 
         # Staying alive (ended games get the terminal reward instead).
         alive = self.game.agent is not None and not done
@@ -387,8 +474,8 @@ class OpenFrontEnv(gym.Env):
             reward += WIN_BONUS + SURVIVAL_BONUS * steps_left
         elif done:
             reward -= LOSS_PENALTY + self.survival_paid
-        elif truncated and not self.is_largest():
-            reward -= self.survival_paid
+        elif truncated:
+            reward -= self.survival_paid * (1.0 - self.land_ratio())
 
         self.prev = now
         return reward, terms
