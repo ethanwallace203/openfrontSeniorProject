@@ -10,6 +10,7 @@ from openfront_il.features.observation_encoder import (
     encode_observation,
     encode_player_candidates,
 )
+from openfront_rl.board_stats import BoardStats
 
 # ---------------------------------------------------------------- reward tuning
 # Every term below is computed in every phase. The phase only changes how much
@@ -131,6 +132,7 @@ class OpenFrontEnv(gym.Env):
         self.survival_paid = 0.0
         self.reserve_breach = 0.0
         self.prev = self._stats()
+        self.board = BoardStats.start(self.game.tick, self.viewer, self.land_tiles, RESERVE)
         return (self._observe() if self.encode_observations else None), {}
 
     def step(self, intent):  # intent: dict from decode_action, or None
@@ -145,6 +147,7 @@ class OpenFrontEnv(gym.Env):
         truncated = (not done and self.max_steps is not None
                      and self.steps >= self.max_steps)
         reward, terms = self._reward(done, won, truncated)
+        self.board.observe(self.game.tick, RESERVE_COST * self.reserve_breach)
         observe = self.encode_observations and self.game.agent_alive
         obs = self._observe() if observe else None
         info = {"won": won, "phase": self.phase,
@@ -183,6 +186,11 @@ class OpenFrontEnv(gym.Env):
         below_before = max(0.0, line - troops)
         below_after = max(0.0, line - after)
         return min((below_after - below_before) / line, 1.0)
+
+    def board_summary(self):
+        """Log lines describing the board at the end of the game (see
+        board_stats.py). Display only."""
+        return self.board.summary(self.game.tick, self.prev["gold"])
 
     def is_largest(self):
         """Whether the agent owns the most tiles of any player (ties count)."""

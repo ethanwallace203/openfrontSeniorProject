@@ -132,7 +132,9 @@ TICKS_PER_STEP = 10
 # Games played at once, one worker process (and one game engine) each. Every
 # round's games feed a single update. Each game needs roughly one core for
 # its engine plus THREADS_PER_GAME for its forward passes and encoding.
-NUM_GAMES = 4
+# 2 on the DGX Spark: with Ollama's ~68 GB resident, 3-4 games plus the
+# update ran it out of memory.
+NUM_GAMES = 2
 # Torch CPU threads per game worker. Left at the default, every worker would
 # use every core and they'd fight over them.
 THREADS_PER_GAME = 3
@@ -145,7 +147,10 @@ ROLLOUT_DEVICE = DEVICE
 # same gradient as one step at a time. On CPU at Onion size (512x512): 1-8
 # all ~65 ms per step, 32 ~95 ms (activations stop fitting in cache), so 8
 # there; on a GPU, bigger batches are what make the update fast.
-UPDATE_BATCH = 32 if DEVICE == "cuda" else 8
+# 8 on the GPU too: on the Spark's shared memory, 32 spiked by 8+ GB during
+# the update (measured: 11.6 GB free -> under 4 GB) and was also slower
+# per step (~54 ms vs ~48 ms).
+UPDATE_BATCH = 8
 
 NOOP = ACTION_TYPES.index("noop")
 _OWNER_MASK = 0xFFF
@@ -672,6 +677,7 @@ class EpisodeResult:
     gold: float
     times: dict[str, float] = field(default_factory=dict)
     largest: bool = False   # owned the most tiles of anyone when it ended
+    board: list[str] = field(default_factory=list)  # log lines: env.board_summary()
 
     @property
     def succeeded(self) -> bool:
@@ -731,6 +737,7 @@ def _game_worker(config: GameConfig, tasks, results) -> None:
                     gold=float(env.prev["gold"]),
                     times=dict(TIMES),
                     largest=_is_largest(env),
+                    board=env.board_summary(),
                 )
             )
     except Exception:
@@ -935,6 +942,8 @@ def main():
                     f"| total reward {result.total_reward:+.3f} | tiles {result.tiles} "
                     f"| gold {result.gold:.0f}"
                 )
+                for line in result.board:
+                    print(line)
                 print("  intents sent:", dict(result.counts))
 
             update_start = time.perf_counter()
