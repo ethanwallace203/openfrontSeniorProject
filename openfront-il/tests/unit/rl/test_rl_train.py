@@ -319,6 +319,24 @@ def test_defense_posts_are_masked_once_it_has_its_allowance() -> None:
     assert mask[post]  # the caller's mask isn't changed
 
 
+def test_tribes_cant_be_asked_for_an_alliance() -> None:
+    from types import SimpleNamespace
+
+    tick = SimpleNamespace(
+        players=[
+            SimpleNamespace(smallID=2, type="BOT"),
+            SimpleNamespace(smallID=3, type="NATION"),
+        ]
+    )
+    ids = np.array([2, 3, 0])  # 0: padding
+    mask = np.array([True, True, False])
+    for name in ("allianceRequest", "allianceExtension"):
+        action = rl_train.ACTION_TYPES.index(name)
+        assert rl_train.no_tribe_alliances(mask, action, ids, tick).tolist() == [False, True, False]
+    attack = rl_train.ACTION_TYPES.index("attack")
+    assert rl_train.no_tribe_alliances(mask, attack, ids, tick).tolist() == [True, True, False]
+
+
 def test_harder_levels_get_longer_games(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rl_train, "STEPS_BY_DIFFICULTY", {"Hard": 3000})
     assert rl_train.steps_for(("Hard", "default"), 2000) == 3000

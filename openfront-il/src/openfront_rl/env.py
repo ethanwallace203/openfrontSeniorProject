@@ -76,7 +76,10 @@ _SEND_ACTIONS = ("attack", "boat")
 # Decisive attacks instead of ~1000 small ones a game. Nations only attack
 # when provoked, so a small attack on one takes a sliver of land and starts
 # a war that drains the army for hundreds of steps.
-#   ATTACK_COST     every attack/boat sent: fewer, bigger ones
+#   ATTACK_COST     every attack on a nation (or human) and every boat:
+#                   fewer, bigger ones. Attacks on tribes and unclaimed land
+#                   are free: charged too, the agent expanded slowly at the
+#                   start and the nations took all 4 tribes (0 kills).
 #   PROVOKE_COST    an attack that starts a war with a nation (no attack
 #                   either way between them going into the step) and is
 #                   smaller than PROVOKE_RATIO of the nation's troops,
@@ -122,9 +125,13 @@ _ALLIANCE_ASKS = ("allianceRequest", "allianceExtension")
 # attacking it, 26-39 posts a game (some attack is almost always coming
 # in); with -1 per post past the allowance, 88-122 posts, and wins at
 # 80% of the map scored -5 to -61.
+#
+# Only the first BONUS_CITIES cities pay: uncapped, 57-63 cities a game
+# were worth ~+30, and a loss with 33 cities scored +26.8.
 CITY_BONUS_FIRST = 2.0      # each of the first CHEAP_CITIES cities built
-CITY_BONUS_LATER = 0.5      # each city after that
+CITY_BONUS_LATER = 0.5      # each city after that, up to BONUS_CITIES
 CHEAP_CITIES = 3
+BONUS_CITIES = 10
 DEFENSE_POST_SHARE = 0.05
 
 
@@ -264,10 +271,14 @@ class OpenFrontEnv(gym.Env):
             target = next((p for p in before.players if p.id == recipient), None)
             if target is not None and target.type == "BOT":
                 events["tribe_alliance_asks"] = 1
-        elif kind in _SEND_ACTIONS:
-            events["attacks_sent"] = 1
-            if kind == "attack":
-                events["provocation"] = self._provocation(intent, before)
+        elif kind == "attack":
+            target = next((p for p in before.players if p.id == intent.get("targetID")), None)
+            # Tribes and unclaimed land (no target player) are free.
+            if target is not None and target.type != "BOT":
+                events["attacks_sent"] = 1
+            events["provocation"] = self._provocation(intent, before)
+        elif kind == "boat":
+            events["attacks_sent"] = 1  # landing tile's owner isn't known here
 
         tick = self.game.tick
         events["nations_killed"] = self._nations_killed(before, tick)
@@ -470,8 +481,10 @@ class OpenFrontEnv(gym.Env):
         # Buildings: cities first (defense posts are masked, see
         # defense_posts_allowed).
         for _ in range(ev["cities_built"]):
-            cheap = self.cities_built < CHEAP_CITIES
-            reward += CITY_BONUS_FIRST if cheap else CITY_BONUS_LATER
+            if self.cities_built < CHEAP_CITIES:
+                reward += CITY_BONUS_FIRST
+            elif self.cities_built < BONUS_CITIES:
+                reward += CITY_BONUS_LATER
             self.cities_built += 1
 
         # Staying alive (ended games get the terminal reward instead).

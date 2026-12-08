@@ -84,7 +84,9 @@ GAMMA = 0.99
 # the "stuck at spawn" ones that estimate came from. 3.5 is the next try.
 # Lower it as RL learns to act on its own.
 NOOP_PENALTY = 3.5
-MAP, BOTS = "Onion", 4
+# 10 tribes (was 4): more to take early and more chances at kills. With 4
+# the nations ate every tribe before the agent got one.
+MAP, BOTS = "Onion", 10
 
 # Opponent strength, as a curriculum of (difficulty, nations) levels. On
 # Medium with Onion's own 3 nations the imitation model lost 80 games of 80,
@@ -113,8 +115,10 @@ PROMOTE_WIN_RATE = 0.6
 # nation-kill terms, no idle cost while building up), defense posts by land,
 # reserve cost 1.5, proportional step cap. 5: provocation only for starting
 # a war, attack/provocation costs capped per game. 6: defense posts masked
-# past the allowance instead of charged.
-REWARD_VERSION = 6
+# past the allowance instead of charged. 7: city bonus for the first 10
+# only, attacks on tribes free, 10 tribes, no alliances with tribes
+# (masked).
+REWARD_VERSION = 7
 # Games against stronger nations take longer to decide: 2000 steps (~33
 # minutes of game time) would cut more good games off at the cap, which
 # then judges them on land alone. Difficulties not listed use
@@ -296,6 +300,21 @@ def limit_defense_posts(unit_mask: np.ndarray, tick, me, land_tiles: int | None)
     return limited
 
 
+_ALLIANCE_ASKS = frozenset(
+    ACTION_TYPES.index(name) for name in ("allianceRequest", "allianceExtension")
+)
+
+
+def no_tribe_alliances(player_mask: np.ndarray, action: int, candidate_ids, tick) -> np.ndarray:
+    """``player_mask`` with tribes (bots) taken out for alliance requests and
+    extensions: an alliance with a tribe only stops the agent taking its
+    land. Unchanged for every other action."""
+    if action not in _ALLIANCE_ASKS:
+        return player_mask
+    tribes = [p.smallID for p in tick.players if p.type == "BOT"]
+    return player_mask & ~np.isin(candidate_ids, tribes)
+
+
 def act_and_record(agent: PolicyAgent, tick, land_tiles: int | None = None):
     """Samples one decision. Returns (StepRecord | None, intent | None).
     ``land_tiles``: the map's land, for the defense-post limit."""
@@ -360,6 +379,7 @@ def act_and_record(agent: PolicyAgent, tick, land_tiles: int | None = None):
     target = None
     if name in PLAYER_TARGET_ACTION_TYPES:
         player_mask = player_target_mask(legality, inputs.candidate_ids, action)
+        player_mask = no_tribe_alliances(player_mask, action, inputs.candidate_ids, tick)
         if not player_mask.any():
             return record, None
         index = sample(out["target_player"][0], player_mask)

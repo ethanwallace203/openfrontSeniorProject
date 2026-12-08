@@ -314,6 +314,14 @@ def test_the_first_cheap_cities_pay_the_most() -> None:
     assert _step(late) - base == pytest.approx(env_module.CITY_BONUS_LATER)
 
 
+def test_cities_past_the_bonus_count_pay_nothing() -> None:
+    """Uncapped, a loss with 33 cities scored +26.8."""
+    same = _stats()
+    env = _env(same, same, events={"cities_built": 1}, cities_built=env_module.BONUS_CITIES)
+    assert _step(env) == pytest.approx(_step(_env(same, same)))
+    assert env.cities_built == env_module.BONUS_CITIES + 1
+
+
 def test_two_cities_in_one_step_straddling_the_cheap_ones() -> None:
     same = _stats()
     env = _env(same, same, events={"cities_built": 2}, cities_built=env_module.CHEAP_CITIES - 1)
@@ -408,10 +416,15 @@ def test_events_count_only_new_buildings_it_started() -> None:
     assert events["cities_built"] == 1
 
 
-def test_every_attack_and_boat_is_counted() -> None:
-    assert _events_for({"type": "attack", "targetID": "tribe", "troops": 1.0})["attacks_sent"] == 1
-    assert _events_for({"type": "boat", "troops": 1.0})["attacks_sent"] == 1
-    assert _events_for({"type": "donate_troops", "troops": 1.0})["attacks_sent"] == 0
+def test_attacks_on_nations_and_boats_are_counted_tribes_are_free() -> None:
+    def sent(intent: dict) -> int:
+        return _events_for(intent)["attacks_sent"]
+
+    assert sent({"type": "attack", "targetID": "nation", "troops": 1.0}) == 1
+    assert sent({"type": "boat", "troops": 1.0}) == 1
+    assert sent({"type": "attack", "targetID": "tribe", "troops": 1.0}) == 0
+    assert sent({"type": "attack", "targetID": None, "troops": 1.0}) == 0  # unclaimed land
+    assert sent({"type": "donate_troops", "troops": 1.0}) == 0
 
 
 def test_a_token_attack_on_a_nation_is_a_provocation() -> None:
