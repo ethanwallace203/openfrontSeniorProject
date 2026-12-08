@@ -369,6 +369,23 @@ def test_nukes_cant_be_aimed_where_the_blast_reaches_its_own_land() -> None:
     assert (rl_train.no_friendly_fire(targets, spatial, "City") == targets).all()
 
 
+def test_no_boats_while_the_army_is_below_the_reserve() -> None:
+    from types import SimpleNamespace
+
+    mask = np.ones(len(rl_train.ACTION_TYPES), dtype=bool)
+    boat = rl_train.BOAT
+
+    def limited(troops: float, max_troops: float | None = 100_000.0) -> np.ndarray:
+        me = SimpleNamespace(troops=troops, maxTroops=max_troops)
+        return rl_train.no_boats_when_drained(mask, me)
+
+    assert not limited(29_000.0)[boat]  # below the 30% line
+    assert limited(29_000.0).sum() == mask.sum() - 1  # nothing else taken out
+    assert limited(30_000.0)[boat]
+    assert limited(5_000.0, max_troops=None)[boat]  # no engine max: no limit
+    assert mask[boat]  # the caller's mask isn't changed
+
+
 def test_harder_levels_get_longer_games(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rl_train, "STEPS_BY_DIFFICULTY", {"Hard": 3000})
     assert rl_train.steps_for(("Hard", "default"), 2000) == 3000

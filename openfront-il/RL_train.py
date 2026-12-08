@@ -56,7 +56,7 @@ from openfront_il.features.observation_encoder import (
     spatial_channel,
 )
 from openfront_il.models.checkpoint_format import load_checkpoint, save_checkpoint
-from openfront_rl.env import OpenFrontEnv, defense_posts_allowed
+from openfront_rl.env import RESERVE, OpenFrontEnv, defense_posts_allowed
 
 
 CHECKPOINT_DIR = DEFAULT_CHECKPOINT.parent
@@ -110,6 +110,10 @@ CURRICULUM: list[tuple[str, int | str]] = [
     ("Easy", "disabled"),
     ("Easy", 1),
     ("Easy", "default"),
+    # Medium with one nation before all three: against three Medium nations
+    # it succeeded in 2 of 34, every loss the same early collapse (peak by
+    # step ~400, eliminated by ~800), so the losses taught it little.
+    ("Medium", 1),
     ("Medium", "default"),
     ("Hard", "default"),
 ]
@@ -342,6 +346,23 @@ def no_friendly_fire(tile_mask: np.ndarray, spatial: np.ndarray, unit: str) -> n
     return tile_mask & ~near_friendly_land(spatial, radius)
 
 
+BOAT = ACTION_TYPES.index("boat")
+
+
+def no_boats_when_drained(action_mask: np.ndarray, me) -> np.ndarray:
+    """``action_mask`` without boats while the army is below the reserve
+    line (env.RESERVE of the engine's max troops). Measured at Medium with
+    one nation: 246-347 boats in 671-940 decisions, the army averaging
+    13-17% of max, and the nation walking over it. Unchanged when the
+    engine's max isn't known."""
+    max_troops = getattr(me, "maxTroops", None)
+    if not max_troops or not action_mask[BOAT] or me.troops >= RESERVE * max_troops:
+        return action_mask
+    limited = action_mask.copy()
+    limited[BOAT] = False
+    return limited
+
+
 _ALLIANCE_ASKS = frozenset(
     ACTION_TYPES.index(name) for name in ("allianceRequest", "allianceExtension")
 )
@@ -368,6 +389,7 @@ def act_and_record(agent: PolicyAgent, tick, land_tiles: int | None = None):
 
     boats = sum(1 for u in tick.units if u.ownerSmallID == me.smallID and u.type == "Transport")
     action_mask = agent.action_type_mask(inputs, legality, me, tick.spawnPhase, boats)
+    action_mask = no_boats_when_drained(action_mask, me)
     if not action_mask.any():
         return None, None
 
