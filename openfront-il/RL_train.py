@@ -129,8 +129,9 @@ PROMOTE_WIN_RATE = 0.6
 # counts as idle without an attack, idle cost capped per game. 9: at a full
 # army only attacks of 25%+ of its troops count as acting, step cap pays by
 # share of the map / 80%, nukes masked off targets that would hit its own
-# or an ally's land.
-REWARD_VERSION = 9
+# or an ally's land. 10: free waiting while building up only in phase 3,
+# reserve cost capped per game (troop donations masked).
+REWARD_VERSION = 10
 # Games against stronger nations take longer to decide: 2000 steps (~33
 # minutes of game time) would cut more good games off at the cap, which
 # then judges them on land alone. Difficulties not listed use
@@ -363,6 +364,19 @@ def no_boats_when_drained(action_mask: np.ndarray, me) -> np.ndarray:
     return limited
 
 
+DONATE_TROOPS = ACTION_TYPES.index("donate_troops")
+
+
+def no_troop_donations(action_mask: np.ndarray) -> np.ndarray:
+    """``action_mask`` without donate_troops: troops given away are troops
+    thrown out (measured: up to 56 donations a game, while losing)."""
+    if not action_mask[DONATE_TROOPS]:
+        return action_mask
+    limited = action_mask.copy()
+    limited[DONATE_TROOPS] = False
+    return limited
+
+
 _ALLIANCE_ASKS = frozenset(
     ACTION_TYPES.index(name) for name in ("allianceRequest", "allianceExtension")
 )
@@ -389,7 +403,7 @@ def act_and_record(agent: PolicyAgent, tick, land_tiles: int | None = None):
 
     boats = sum(1 for u in tick.units if u.ownerSmallID == me.smallID and u.type == "Transport")
     action_mask = agent.action_type_mask(inputs, legality, me, tick.spawnPhase, boats)
-    action_mask = no_boats_when_drained(action_mask, me)
+    action_mask = no_troop_donations(no_boats_when_drained(action_mask, me))
     if not action_mask.any():
         return None, None
 

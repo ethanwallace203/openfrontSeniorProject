@@ -58,7 +58,7 @@ def _env(
     _stats."""
     env = OpenFrontEnv.__new__(OpenFrontEnv)
     env.prev, env.phase, env.idle_streak = prev, 1, 0
-    env.reserve_breach = reserve_breach
+    env.reserve_breach, env.reserve_charged = reserve_breach, 0.0
     env.events = {**env_module._no_events(), **(events or {})}
     env.cities_built = cities_built
     env.costs_paid = {}
@@ -502,9 +502,10 @@ def test_killing_a_nation_needs_an_attack_on_it() -> None:
 # ------------------------------------------------------------------- idle cost
 
 
-def _idle_env(troops: float, max_troops: float | None, streak: int) -> OpenFrontEnv:
+def _idle_env(troops: float, max_troops: float | None, streak: int,
+              phase: int = 3) -> OpenFrontEnv:
     env = _env(_stats(), _stats(), troops=troops, max_troops=max_troops)
-    env.idle_streak = streak
+    env.idle_streak, env.phase = streak, phase
     return env
 
 
@@ -513,6 +514,28 @@ def test_waiting_to_build_up_is_not_idling() -> None:
     assert _idle_env(line - 1, MAX_TROOPS, 0)._building_up()
     assert not _idle_env(line, MAX_TROOPS, 0)._building_up()
     assert not _idle_env(1.0, None, 0)._building_up()  # no engine cap: treat as idle
+
+
+@pytest.mark.parametrize("phase", [1, 2])
+def test_waiting_is_idling_during_the_land_grab(phase: int) -> None:
+    """Free waiting with a small army made noops free all through the land
+    grab, and Medium nations won it."""
+    env = _idle_env(0.2 * MAX_TROOPS, MAX_TROOPS, 0, phase=phase)
+    assert not env._building_up()
+    assert env._is_idle(None)
+
+
+def test_the_reserve_cost_stops_at_a_per_game_cap() -> None:
+    """A Medium game paid -84 of it (-128 in all)."""
+    same = _stats()
+    env = _env(same, same, reserve_breach=1.0)
+    base = _step(_env(same, same))
+    total = 0.0
+    for _ in range(200):
+        env.prev = same
+        total += base - _step(env)
+    assert total == pytest.approx(env_module.RESERVE_COST_CAP)
+    assert env.reserve_charged == 0.0  # nothing left to charge
 
 
 def test_step_resets_the_idle_streak_while_building_up() -> None:

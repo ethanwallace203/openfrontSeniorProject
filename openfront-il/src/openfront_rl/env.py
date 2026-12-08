@@ -83,6 +83,9 @@ SURVIVAL_BONUS = 0.02
 # -23.5 over ~1950 steps, less than the land the attacks took.
 RESERVE = 0.30
 RESERVE_COST = 1.5
+# Per-game cap (see _charge): the one cost that had none, a Medium game
+# paid -84 of it (-128 in all), drowning every other signal.
+RESERVE_COST_CAP = 25.0
 _SEND_ACTIONS = ("attack", "boat")
 
 # Decisive attacks instead of ~1000 small ones a game. Nations only attack
@@ -104,7 +107,12 @@ _SEND_ACTIONS = ("attack", "boat")
 #   NATION_KILL     a nation that died while the agent was attacking it
 #   BUILDUP_LEVEL   noops while the army is below this share of max troops
 #                   don't count toward the idle cost: waiting to build up
-#                   for a big attack is the point, not stalling
+#                   for a big attack is the point, not stalling. Only in
+#                   phase 3 (tribes gone): while there's unclaimed land or
+#                   tribes to take, the army is always small, so this made
+#                   waiting free through the land grab, and Medium nations
+#                   won it (55% noops, peak ~35%, the nation at 80% by step
+#                   ~500).
 #   FULL_ARMY_LEVEL at or above this share of max troops, any step without
 #                   an attack or boat counts toward the idle cost, not just
 #                   noops: a full army barely regrows, so sitting on one
@@ -209,6 +217,7 @@ class OpenFrontEnv(gym.Env):
         self.steps = 0
         self.survival_paid = 0.0
         self.reserve_breach = 0.0
+        self.reserve_charged = 0.0  # this step's reserve cost, after the cap
         self.events = _no_events()
         self.cities_built = 0
         self.costs_paid = {}  # per-game totals of the capped costs (_charge)
@@ -239,6 +248,7 @@ class OpenFrontEnv(gym.Env):
         self.steps = 0
         self.survival_paid = 0.0
         self.reserve_breach = 0.0
+        self.reserve_charged = 0.0
         self.events = _no_events()
         self.cities_built = 0
         self.costs_paid = {}
@@ -261,7 +271,7 @@ class OpenFrontEnv(gym.Env):
         truncated = (not done and self.max_steps is not None
                      and self.steps >= self.max_steps)
         reward, terms = self._reward(done, won, truncated)
-        self.board.observe(self.game.tick, RESERVE_COST * self.reserve_breach)
+        self.board.observe(self.game.tick, self.reserve_charged)
         observe = self.encode_observations and self.game.agent_alive
         obs = self._observe() if observe else None
         info = {"won": won, "phase": self.phase,
@@ -354,16 +364,17 @@ class OpenFrontEnv(gym.Env):
         return float(agent.troops) / float(agent.maxTroops)
 
     def _building_up(self):
-        """Whether the army is below BUILDUP_LEVEL of the engine's max."""
+        """Whether waiting is building up: the army below BUILDUP_LEVEL of
+        the engine's max, once the tribes are gone (phase 3)."""
         level = self._army_level()
-        return level is not None and level < BUILDUP_LEVEL
+        return self.phase >= 3 and level is not None and level < BUILDUP_LEVEL
 
     def _is_idle(self, intent):
         """Whether this step counts toward the idle cost. With a full army
         (FULL_ARMY_LEVEL) anything but a real attack or boat (sending at
         least REAL_ATTACK_SHARE of its troops) is idle; otherwise any
         attack or boat counts as acting, and only a noop is idle, and not
-        while the army builds up (BUILDUP_LEVEL)."""
+        while the army builds up (BUILDUP_LEVEL, phase 3 only)."""
         sends = intent is not None and intent.get("type") in _SEND_ACTIONS
         level = self._army_level()
         if level is not None and level >= FULL_ARMY_LEVEL:
@@ -518,7 +529,9 @@ class OpenFrontEnv(gym.Env):
 
         # Attacking from below the troop reserve.
         terms["reserve_breach"] = self.reserve_breach
-        reward -= RESERVE_COST * self.reserve_breach
+        self.reserve_charged = self._charge("reserve", RESERVE_COST * self.reserve_breach,
+                                            RESERVE_COST_CAP)
+        reward -= self.reserve_charged
 
         # Diplomacy: betrayal, and alliances with tribes.
         ev = self.events

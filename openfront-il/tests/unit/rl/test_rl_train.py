@@ -386,6 +386,14 @@ def test_no_boats_while_the_army_is_below_the_reserve() -> None:
     assert mask[boat]  # the caller's mask isn't changed
 
 
+def test_troop_donations_are_masked() -> None:
+    mask = np.ones(len(rl_train.ACTION_TYPES), dtype=bool)
+    limited = rl_train.no_troop_donations(mask)
+    assert not limited[rl_train.DONATE_TROOPS]
+    assert limited.sum() == mask.sum() - 1
+    assert mask[rl_train.DONATE_TROOPS]  # the caller's mask isn't changed
+
+
 def test_harder_levels_get_longer_games(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rl_train, "STEPS_BY_DIFFICULTY", {"Hard": 3000})
     assert rl_train.steps_for(("Hard", "default"), 2000) == 3000
