@@ -55,12 +55,12 @@ from openfront_il.models.checkpoint_format import load_checkpoint, save_checkpoi
 from openfront_rl.env import OpenFrontEnv
 from openfront_rl.masks import (
     limit_defense_posts,
+    no_alliance_with_last_rival,
     no_boats_when_drained,
     no_donations,
     no_friendly_fire,
     no_tribe_alliances,
 )
-
 
 CHECKPOINT_DIR = DEFAULT_CHECKPOINT.parent
 BC_PATH = CHECKPOINT_DIR / "bc.pt"          # original weights from IL side
@@ -135,7 +135,8 @@ PROMOTE_WIN_RATE = 0.6
 # or an ally's land. 10: free waiting while building up only in phase 3,
 # reserve cost capped per game (troop donations masked). 11: the step cap
 # pays by share of the map / 80% even as the largest (it allied the last
-# nations once it led and sat out the cap).
+# nations once it led and sat out the cap); no alliance requests or
+# extensions once only one other player is alive (masked).
 REWARD_VERSION = 11
 # Games against stronger nations take longer to decide: 2000 steps (~33
 # minutes of game time) would cut more good games off at the cap, which
@@ -312,6 +313,7 @@ def act_and_record(agent: PolicyAgent, tick, land_tiles: int | None = None):
     boats = sum(1 for u in tick.units if u.ownerSmallID == me.smallID and u.type == "Transport")
     action_mask = agent.action_type_mask(inputs, legality, me, tick.spawnPhase, boats)
     action_mask = no_donations(no_boats_when_drained(action_mask, me))
+    action_mask = no_alliance_with_last_rival(action_mask, tick, me)
     if not action_mask.any():
         return None, None
 

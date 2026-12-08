@@ -43,7 +43,8 @@ def main() -> None:
         "--rl-masks",
         action="store_true",
         help="apply RL training's masks (defense-post limit, no troop donations, no tribe "
-        "alliances, no boats while drained, nuke blast check) - use for RL checkpoints",
+        "alliances, no alliance with the last rival, no boats while drained, nuke blast "
+        "check) - use for RL checkpoints",
     )
     parser.add_argument("--max-steps", type=int, default=5000)
     parser.add_argument("--no-save", action="store_true")

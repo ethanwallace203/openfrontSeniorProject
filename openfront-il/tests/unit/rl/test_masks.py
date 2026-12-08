@@ -106,6 +106,25 @@ def test_troop_and_gold_donations_are_masked() -> None:
     assert mask[masks.DONATE_TROOPS] and mask[masks.DONATE_GOLD]  # caller's mask unchanged
 
 
+def test_no_alliances_once_only_one_rival_is_left() -> None:
+    mask = np.ones(len(ACTION_TYPES), dtype=bool)
+    asks = [ACTION_TYPES.index("allianceRequest"), ACTION_TYPES.index("allianceExtension")]
+    me = SimpleNamespace(smallID=1)
+
+    def limited(*others: bool) -> np.ndarray:  # alive flags of the other players
+        players = [SimpleNamespace(smallID=1, isAlive=True)]
+        players += [SimpleNamespace(smallID=i + 2, isAlive=a) for i, a in enumerate(others)]
+        return masks.no_alliance_with_last_rival(mask, SimpleNamespace(players=players), me)
+
+    assert limited(True, True)[asks].all()  # someone else to team up against
+    assert limited(True, True, False)[asks].all()
+    one_left = limited(True, False, False)
+    assert not one_left[asks].any()
+    assert one_left.sum() == mask.sum() - 2  # nothing else taken out
+    assert one_left[ACTION_TYPES.index("breakAlliance")]
+    assert mask[asks].all()  # the caller's mask isn't changed
+
+
 # ------------------------------------------------- the agent used for local play
 
 
@@ -129,9 +148,12 @@ def test_the_plain_agent_adds_no_masks() -> None:
 def test_the_rl_agent_applies_the_training_masks() -> None:
     agent = _agent(masks.RLMaskedAgent)
     drained = SimpleNamespace(smallID=1, troops=1.0, maxTroops=100_000.0, numTilesOwned=10)
-    actions = agent.limit_action_types(np.ones(len(ACTION_TYPES), dtype=bool), None, drained)
+    one_rival = SimpleNamespace(players=[SimpleNamespace(smallID=1, isAlive=True),
+                                         SimpleNamespace(smallID=2, isAlive=True)])
+    actions = agent.limit_action_types(np.ones(len(ACTION_TYPES), dtype=bool), one_rival, drained)
     assert not actions[masks.BOAT] and not actions[masks.DONATE_TROOPS]
     assert not actions[masks.DONATE_GOLD]
+    assert not actions[ACTION_TYPES.index("allianceExtension")]
 
     posts = SimpleNamespace(units=[SimpleNamespace(ownerSmallID=1, type="Defense Post")])
     units = agent.limit_units(np.ones(len(UNIT_TYPES), dtype=bool), posts, drained)

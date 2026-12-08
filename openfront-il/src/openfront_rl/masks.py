@@ -115,6 +115,24 @@ def no_tribe_alliances(player_mask: np.ndarray, action: int, candidate_ids, tick
     return player_mask & ~np.isin(candidate_ids, tribes)
 
 
+def no_alliance_with_last_rival(action_mask: np.ndarray, tick, me) -> np.ndarray:
+    """``action_mask`` without allianceRequest or allianceExtension (asking,
+    accepting, renewing) once only one other player is alive: an alliance
+    is for coordinating against someone else, and with no one else it can
+    only end the game in a stalemate. Its current alliance then runs out
+    (5 minutes) without a betrayal, and it can attack. Measured at Medium
+    with one nation: allied with the nation after the tribes died, 185-186
+    extensions a game and every chance to win stalled at the step cap."""
+    if not any(action_mask[i] for i in _ALLIANCE_ASKS):
+        return action_mask
+    rivals = sum(1 for p in tick.players if p.isAlive and p.smallID != me.smallID)
+    if rivals != 1:
+        return action_mask
+    limited = action_mask.copy()
+    limited[list(_ALLIANCE_ASKS)] = False
+    return limited
+
+
 def land_tiles_of(header) -> int:
     """The map's land tiles (for the defense-post allowance)."""
     return int(((decode_terrain(header) >> _IS_LAND_BIT) & 1).sum())
@@ -131,7 +149,8 @@ class RLMaskedAgent(PolicyAgent):
         self.land_tiles = land_tiles_of(header)
 
     def limit_action_types(self, mask: np.ndarray, tick: Any, me: Any) -> np.ndarray:
-        return no_donations(no_boats_when_drained(mask, me))
+        mask = no_donations(no_boats_when_drained(mask, me))
+        return no_alliance_with_last_rival(mask, tick, me)
 
     def limit_units(self, mask: np.ndarray, tick: Any, me: Any) -> np.ndarray:
         return limit_defense_posts(mask, tick, me, self.land_tiles)
