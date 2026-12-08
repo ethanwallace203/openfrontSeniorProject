@@ -299,6 +299,26 @@ def test_curriculum_stays_on_its_last_level(monkeypatch: pytest.MonkeyPatch) -> 
     assert curriculum.is_last
 
 
+def test_defense_posts_are_masked_once_it_has_its_allowance() -> None:
+    from types import SimpleNamespace
+
+    post = rl_train.DEFENSE_POST
+    mask = np.ones(len(rl_train.UNIT_TYPES), dtype=bool)
+    me = SimpleNamespace(smallID=1, numTilesOwned=200)  # 20% of 1000: 4 allowed
+
+    def limited(posts: int, owner: int = 1, land: int | None = 1000) -> np.ndarray:
+        units = [SimpleNamespace(ownerSmallID=owner, type="Defense Post") for _ in range(posts)]
+        units.append(SimpleNamespace(ownerSmallID=1, type="City"))
+        return rl_train.limit_defense_posts(mask, SimpleNamespace(units=units), me, land)
+
+    assert limited(3)[post]
+    assert not limited(4)[post]
+    assert limited(4).sum() == mask.sum() - 1  # nothing else taken out
+    assert limited(10, owner=2)[post]  # someone else's posts don't count
+    assert limited(10, land=None)[post]  # no land count: no limit
+    assert mask[post]  # the caller's mask isn't changed
+
+
 def test_harder_levels_get_longer_games(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rl_train, "STEPS_BY_DIFFICULTY", {"Hard": 3000})
     assert rl_train.steps_for(("Hard", "default"), 2000) == 3000

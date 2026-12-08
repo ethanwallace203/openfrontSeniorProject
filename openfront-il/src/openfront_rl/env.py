@@ -114,16 +114,24 @@ _ALLIANCE_ASKS = ("allianceRequest", "allianceExtension")
 # own under construction; captured buildings don't count). Cities raise
 # max troops by 250k per level and the first three are the cheap ones
 # (125k, 250k, 500k; then 1M each, Config.ts unitInfo), so they pay the
-# most. Defense posts: one per DEFENSE_POST_SHARE of the map it owns is
-# free, each one started past that costs. Measured with an "only when not
-# under attack" rule instead: 26-39 posts a game (~8M gold, after the 4th
-# each costs 250k), since some attack is almost always coming in, often
-# one it provoked.
+# most.
+#
+# Defense posts: at most one per DEFENSE_POST_SHARE of the map it owns
+# (defense_posts_allowed). Not a reward term: rl_train.py masks building
+# one past the allowance. Measured: with a cost only when nothing was
+# attacking it, 26-39 posts a game (some attack is almost always coming
+# in); with -1 per post past the allowance, 88-122 posts, and wins at
+# 80% of the map scored -5 to -61.
 CITY_BONUS_FIRST = 2.0      # each of the first CHEAP_CITIES cities built
 CITY_BONUS_LATER = 0.5      # each city after that
 CHEAP_CITIES = 3
 DEFENSE_POST_SHARE = 0.05
-EXCESS_DEFENSE_POST_COST = 1.0
+
+
+def defense_posts_allowed(tiles, land_tiles):
+    """How many defense posts the agent may own with ``tiles`` of the
+    map's ``land_tiles``: one per DEFENSE_POST_SHARE, at least one."""
+    return max(1, int(tiles / max(land_tiles, 1) / DEFENSE_POST_SHARE))
 
 # Largest relative change (gold, enemy tiles) one step can count: 1.0 =
 # doubling. Tiles and troops use log changes capped at the same doubling,
@@ -142,8 +150,7 @@ _IS_LAND_BIT = 7        # terrain byte layout, same as observation_encoder
 
 def _no_events():
     return {"alliances_broken": 0, "tribe_alliance_asks": 0,
-            "cities_built": 0, "excess_defense_posts": 0,
-            "attacks_sent": 0, "provocation": 0.0, "nations_killed": 0}
+            "cities_built": 0, "attacks_sent": 0, "provocation": 0.0, "nations_killed": 0}
 
 
 class OpenFrontEnv(gym.Env):
@@ -265,23 +272,12 @@ class OpenFrontEnv(gym.Env):
         tick = self.game.tick
         events["nations_killed"] = self._nations_killed(before, tick)
 
-        # New buildings of its own, still under construction: ones it
-        # started, not ones it captured.
-        me = next((p for p in tick.players if p.smallID == self.viewer), None)
-        share = 0.0 if me is None else me.numTilesOwned / max(self.land_tiles, 1)
-        allowed_posts = max(1, int(share / DEFENSE_POST_SHARE))
-        posts = sum(1 for u in tick.units
-                    if u.ownerSmallID == self.viewer and u.type == "Defense Post")
-        new_posts = 0
-        for u in tick.units:
-            if (u.ownerSmallID != self.viewer or u.id in own_units_before
-                    or not u.isUnderConstruction):
-                continue
-            if u.type == "City":
-                events["cities_built"] += 1
-            elif u.type == "Defense Post":
-                new_posts += 1
-        events["excess_defense_posts"] = min(new_posts, max(0, posts - allowed_posts))
+        # New cities of its own, still under construction: ones it started,
+        # not ones it captured.
+        events["cities_built"] = sum(
+            1 for u in tick.units
+            if u.ownerSmallID == self.viewer and u.id not in own_units_before
+            and u.isUnderConstruction and u.type == "City")
         return events
 
     def _provocation(self, intent, before):
@@ -471,12 +467,12 @@ class OpenFrontEnv(gym.Env):
                                PROVOKE_COST_CAP)
         reward += NATION_KILL_BONUS * ev["nations_killed"]
 
-        # Buildings: cities first, defense posts only in proportion to land.
+        # Buildings: cities first (defense posts are masked, see
+        # defense_posts_allowed).
         for _ in range(ev["cities_built"]):
             cheap = self.cities_built < CHEAP_CITIES
             reward += CITY_BONUS_FIRST if cheap else CITY_BONUS_LATER
             self.cities_built += 1
-        reward -= EXCESS_DEFENSE_POST_COST * ev["excess_defense_posts"]
 
         # Staying alive (ended games get the terminal reward instead).
         alive = self.game.agent is not None and not done

@@ -290,10 +290,12 @@ def test_asking_a_tribe_for_an_alliance_costs() -> None:
     assert _reward_for(tribe_alliance_asks=1) == pytest.approx(-env_module.TRIBE_ALLIANCE_COST)
 
 
-def test_excess_defense_posts_cost() -> None:
-    assert _reward_for(excess_defense_posts=2) == pytest.approx(
-        -2 * env_module.EXCESS_DEFENSE_POST_COST
-    )
+def test_defense_posts_allowed_grow_with_land() -> None:
+    allowed = env_module.defense_posts_allowed
+    assert allowed(200, 1000) == 4  # 20% of the map
+    assert allowed(10, 1000) == 1  # a small empire still gets one
+    assert allowed(0, 1000) == 1
+    assert allowed(800, 1000) == 16
 
 
 def test_attack_terms() -> None:
@@ -404,33 +406,6 @@ def test_events_count_only_new_buildings_it_started() -> None:
     env, before = _events_env(units)
     events = env._events(None, before, env._own_unit_ids(before))
     assert events["cities_built"] == 1
-
-
-def _posts_events(old_posts: int, new_posts: int, share: float, *, attacked: bool = False):
-    """Own defense posts: ``old_posts`` it had, ``new_posts`` started this
-    step, owning ``share`` of a 1000-tile map."""
-    old = [_unit(100 + i, "Defense Post", building=False) for i in range(old_posts)]
-    new = [_unit(200 + i, "Defense Post") for i in range(new_posts)]
-    players = _players(me=_p("me", 1, "HUMAN", tiles=int(share * 1000)))
-    incoming = [_attack(1, attacker=3)] if attacked else []
-    env, before = _events_env(old + new, before_attacks=incoming, before_units=old,
-                              before_players=players, after_players=players)
-    return env._events(None, before, env._own_unit_ids(before))
-
-
-def test_defense_posts_are_free_up_to_one_per_share_of_the_map() -> None:
-    # 20% of the map: 4 posts allowed.
-    assert _posts_events(3, 1, 0.20)["excess_defense_posts"] == 0
-    assert _posts_events(3, 2, 0.20)["excess_defense_posts"] == 1
-    assert _posts_events(10, 1, 0.20)["excess_defense_posts"] == 1  # only the new one
-    assert _posts_events(10, 0, 0.20)["excess_defense_posts"] == 0  # owning isn't charged
-    # A small empire still gets one.
-    assert _posts_events(0, 1, 0.01)["excess_defense_posts"] == 0
-
-
-def test_being_under_attack_no_longer_excuses_extra_posts() -> None:
-    """Measured: 26-39 posts a game when any incoming attack made them free."""
-    assert _posts_events(10, 1, 0.20, attacked=True)["excess_defense_posts"] == 1
 
 
 def test_every_attack_and_boat_is_counted() -> None:

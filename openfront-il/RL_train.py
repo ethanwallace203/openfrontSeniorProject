@@ -45,13 +45,14 @@ from openfront_il.features.action_encoder import (
     AMOUNT_ACTION_TYPES,
     PLAYER_TARGET_ACTION_TYPES,
     TILE_TARGET_ACTION_TYPES,
+    UNIT_TYPES,
     EncodedAction,
     decode_amount_bucket,
     encode_tile_target_mask,
 )
 from openfront_il.features.observation_encoder import SPATIAL_CHANNELS, decode_tile_state
 from openfront_il.models.checkpoint_format import load_checkpoint, save_checkpoint
-from openfront_rl.env import OpenFrontEnv
+from openfront_rl.env import OpenFrontEnv, defense_posts_allowed
 
 
 CHECKPOINT_DIR = DEFAULT_CHECKPOINT.parent
@@ -111,8 +112,9 @@ PROMOTE_WIN_RATE = 0.6
 # 3: diplomacy and building terms. 4: decisive attacks (attack, provoke and
 # nation-kill terms, no idle cost while building up), defense posts by land,
 # reserve cost 1.5, proportional step cap. 5: provocation only for starting
-# a war, attack/provocation costs capped per game.
-REWARD_VERSION = 5
+# a war, attack/provocation costs capped per game. 6: defense posts masked
+# past the allowance instead of charged.
+REWARD_VERSION = 6
 # Games against stronger nations take longer to decide: 2000 steps (~33
 # minutes of game time) would cut more good games off at the cap, which
 # then judges them on land alone. Difficulties not listed use
@@ -276,8 +278,27 @@ def action_logits(out) -> torch.Tensor:
 
 # ---------------------------------------------------------------- rollout step
 
-def act_and_record(agent: PolicyAgent, tick):
-    """Samples one decision. Returns (StepRecord | None, intent | None)."""
+DEFENSE_POST = UNIT_TYPES.index("Defense Post")
+
+
+def limit_defense_posts(unit_mask: np.ndarray, tick, me, land_tiles: int | None) -> np.ndarray:
+    """``unit_mask`` with Defense Post taken out once the agent owns its
+    allowance (env.defense_posts_allowed; posts under construction count).
+    Unchanged when ``land_tiles`` is unknown."""
+    if not land_tiles or not unit_mask[DEFENSE_POST]:
+        return unit_mask
+    posts = sum(1 for u in tick.units
+                if u.ownerSmallID == me.smallID and u.type == "Defense Post")
+    if posts < defense_posts_allowed(me.numTilesOwned, land_tiles):
+        return unit_mask
+    limited = unit_mask.copy()
+    limited[DEFENSE_POST] = False
+    return limited
+
+
+def act_and_record(agent: PolicyAgent, tick, land_tiles: int | None = None):
+    """Samples one decision. Returns (StepRecord | None, intent | None).
+    ``land_tiles``: the map's land, for the defense-post limit."""
     policy, decoder, header = agent.policy, agent._decoder, agent._header
     me = next(p for p in tick.players if p.clientID == AGENT_CLIENT_ID)
     legality = tick.legal[AGENT_CLIENT_ID]
@@ -307,6 +328,7 @@ def act_and_record(agent: PolicyAgent, tick):
     unit_index = 0
     if name == "build_unit":
         unit_mask = buildable_unit_mask(decoder, legality, inputs.spatial)
+        unit_mask = limit_defense_posts(unit_mask, tick, me, land_tiles)
         if not unit_mask.any():
             return record, None
         unit_index = sample(out["unit_type"][0], unit_mask)
@@ -652,7 +674,7 @@ def run_episode(
     won = None
     for _ in range(steps):
         with timed("act"):
-            record, intent = act_and_record(agent, env.game.tick)
+            record, intent = act_and_record(agent, env.game.tick, env.land_tiles)
         with timed("engine"):
             _, reward, done, _, info = env.step(intent)
         counts[ACTION_TYPES[record.action] if record and intent else "noop/none"] += 1
