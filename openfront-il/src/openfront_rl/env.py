@@ -68,6 +68,27 @@ RESERVE = 0.30
 RESERVE_COST = 0.5
 _SEND_ACTIONS = ("attack", "boat")
 
+# Diplomacy. Breaking an alliance makes the agent a traitor (a defense
+# penalty, and nations turn on it); measured, it sent 15-53 breakAlliance
+# intents a game and was a traitor for 28-56% of it. Every break is
+# charged, including ones with no alliance to break, so the spam stops too.
+# Tribes (bots) are weak and get eaten anyway: an alliance with one only
+# stops the agent taking their land, so asking one costs too.
+BREAK_ALLIANCE_COST = 2.0
+TRIBE_ALLIANCE_COST = 0.5
+_ALLIANCE_ASKS = ("allianceRequest", "allianceExtension")
+
+# Buildings, judged by what the agent starts building (a new unit of its
+# own under construction; captured buildings don't count). Cities raise
+# max troops by 250k per level and the first three are the cheap ones
+# (125k, 250k, 500k; then 1M each, Config.ts unitInfo), so they pay the
+# most. A defense post with no attack coming in is gold that could have
+# been a city.
+CITY_BONUS_FIRST = 2.0      # each of the first CHEAP_CITIES cities built
+CITY_BONUS_LATER = 0.5      # each city after that
+CHEAP_CITIES = 3
+IDLE_DEFENSE_POST_COST = 1.0
+
 # Largest relative change (gold, enemy tiles) one step can count: 1.0 =
 # doubling. Tiles and troops use log changes capped at the same doubling,
 # LOG_CAP. See _reward's rel() and logchange().
@@ -81,6 +102,11 @@ IDLE_COST_CAP = 20      # stop growing the penalty after this many extra noops
 # Phase boundaries
 LAND_CUTOFF = 0.02      # phase 2 starts when <= 2% of land is unowned
 _IS_LAND_BIT = 7        # terrain byte layout, same as observation_encoder
+
+
+def _no_events():
+    return {"alliances_broken": 0, "tribe_alliance_asks": 0,
+            "cities_built": 0, "idle_defense_posts": 0}
 
 
 class OpenFrontEnv(gym.Env):
@@ -104,6 +130,8 @@ class OpenFrontEnv(gym.Env):
         self.steps = 0
         self.survival_paid = 0.0
         self.reserve_breach = 0.0
+        self.events = _no_events()
+        self.cities_built = 0
         self.ticks_per_step = ticks_per_step
         self.cell_factor = cell_factor
         self.encode_observations = encode_observations
@@ -131,6 +159,8 @@ class OpenFrontEnv(gym.Env):
         self.steps = 0
         self.survival_paid = 0.0
         self.reserve_breach = 0.0
+        self.events = _no_events()
+        self.cities_built = 0
         self.prev = self._stats()
         self.board = BoardStats.start(self.game.tick, self.viewer, self.land_tiles, RESERVE)
         return (self._observe() if self.encode_observations else None), {}
@@ -139,9 +169,12 @@ class OpenFrontEnv(gym.Env):
         # Idle counter: consecutive steps with no action. Any action resets it.
         self.idle_streak = self.idle_streak + 1 if intent is None else 0
         self.reserve_breach = self._reserve_breach(intent)
+        before = self.game.tick
+        own_units = self._own_unit_ids(before)
 
         self.game.step([intent] if intent else [], self.ticks_per_step)
         self.steps += 1
+        self.events = self._events(intent, before, own_units)
         done = self.game.is_done
         won = self.game.agent_won
         truncated = (not done and self.max_steps is not None
@@ -167,6 +200,37 @@ class OpenFrontEnv(gym.Env):
                 "legal_actions": mask, "legality": legality}
 
     # ------------------------------------------------------------------ state
+
+    def _own_unit_ids(self, tick):
+        return {u.id for u in tick.units if u.ownerSmallID == self.viewer}
+
+    def _events(self, intent, before, own_units_before):
+        """What the agent did this step that the diplomacy and building
+        terms judge. ``before``: the tick the intent was chosen on."""
+        events = _no_events()
+        kind = (intent or {}).get("type")
+        if kind == "breakAlliance":
+            events["alliances_broken"] = 1
+        elif kind in _ALLIANCE_ASKS:
+            recipient = intent.get("recipient")
+            target = next((p for p in before.players if p.id == recipient), None)
+            if target is not None and target.type == "BOT":
+                events["tribe_alliance_asks"] = 1
+
+        # New buildings of its own, still under construction: ones it
+        # started, not ones it captured.
+        tick = self.game.tick
+        under_attack = any(a.targetSmallID == self.viewer
+                           for t in (before, tick) for a in t.attacks)
+        for u in tick.units:
+            if (u.ownerSmallID != self.viewer or u.id in own_units_before
+                    or not u.isUnderConstruction):
+                continue
+            if u.type == "City":
+                events["cities_built"] += 1
+            elif u.type == "Defense Post" and not under_attack:
+                events["idle_defense_posts"] += 1
+        return events
 
     def _reserve_breach(self, intent):
         """How far below the reserve line (RESERVE of max troops) an
@@ -296,6 +360,19 @@ class OpenFrontEnv(gym.Env):
         # Attacking from below the troop reserve.
         terms["reserve_breach"] = self.reserve_breach
         reward -= RESERVE_COST * self.reserve_breach
+
+        # Diplomacy: betrayal, and alliances with tribes.
+        ev = self.events
+        terms.update({k: float(v) for k, v in ev.items()})
+        reward -= BREAK_ALLIANCE_COST * ev["alliances_broken"]
+        reward -= TRIBE_ALLIANCE_COST * ev["tribe_alliance_asks"]
+
+        # Buildings: cities first, no defense posts in peacetime.
+        for _ in range(ev["cities_built"]):
+            cheap = self.cities_built < CHEAP_CITIES
+            reward += CITY_BONUS_FIRST if cheap else CITY_BONUS_LATER
+            self.cities_built += 1
+        reward -= IDLE_DEFENSE_POST_COST * ev["idle_defense_posts"]
 
         # Staying alive (ended games get the terminal reward instead).
         alive = self.game.agent is not None and not done

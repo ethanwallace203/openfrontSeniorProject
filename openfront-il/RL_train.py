@@ -69,7 +69,9 @@ STEPS_PER_EPISODE = 2000
 # 0.0006-0.0033 with 0.4-3.8% clipped, well under the TARGET_KL stop.
 # Healthy is roughly KL 0.005-0.02 with a few % clipped: raise it if KL stays
 # well under that, lower it if rounds keep stopping early.
-LEARNING_RATE = 2e-4
+# 1e-4 from curriculum level 3: at 2e-4 clipping reached 10-14% and the
+# success rate slid from 21 to 11 of 40 over ~30 games.
+LEARNING_RATE = 1e-4
 GAMMA = 0.99
 # Subtracted from the noop logit when sampling and in the update (so the
 # gradients stay exact for the policy that actually played). The starting
@@ -106,7 +108,7 @@ CURRICULUM: list[tuple[str, int | str]] = [
 ]
 PROMOTE_WIN_RATE = 0.6
 # Bump when env.py's reward changes, so best.pt's score starts over.
-REWARD_VERSION = 2
+REWARD_VERSION = 3  # 3: diplomacy and building terms
 PROMOTE_WINDOW = 40
 
 # PPO. Each round's steps are reused for up to PPO_EPOCHS passes, in
@@ -120,8 +122,9 @@ PPO_MINIBATCH = 256
 CLIP_RANGE = 0.2
 TARGET_KL = 0.02
 # Bonus on the action-type head's entropy, so the policy can't collapse
-# onto one choice (e.g. always noop) and stop exploring.
-ENTROPY_COEF = 0.01
+# onto one choice (e.g. always noop) and stop exploring. 0.005 since
+# entropy crept from 0.79 to 1.06 at level 3 (more random, not better).
+ENTROPY_COEF = 0.005
 VALUE_COEF = 0.5
 # The value head starts untrained (bc.pt has none), so it learns much faster
 # than the policy, which is being fine-tuned.

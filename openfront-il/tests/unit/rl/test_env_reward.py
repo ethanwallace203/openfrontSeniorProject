@@ -48,13 +48,18 @@ def _env(
     max_steps: int | None = 2000,
     survival_paid: float = 0.0,
     others_tiles: int = 10,
+    events: dict[str, int] | None = None,
+    cities_built: int = 0,
 ) -> OpenFrontEnv:
     """An env with no engine behind it: _reward only needs prev, the phase,
-    the idle streak, the reserve breach, the step count, whether the agent
-    is alive, the players' tiles (for the step cap) and _stats."""
+    the idle streak, the reserve breach, this step's events, the step count,
+    whether the agent is alive, the players' tiles (for the step cap) and
+    _stats."""
     env = OpenFrontEnv.__new__(OpenFrontEnv)
     env.prev, env.phase, env.idle_streak = prev, 1, 0
     env.reserve_breach = reserve_breach
+    env.events = {**env_module._no_events(), **(events or {})}
+    env.cities_built = cities_built
     env.steps, env.max_steps, env.survival_paid = steps, max_steps, survival_paid
     env.viewer = 1
     agent = SimpleNamespace(troops=troops, maxTroops=max_troops, numTilesOwned=int(now["tiles"]))
@@ -247,3 +252,110 @@ def test_outcomes_are_ordered_win_cap_largest_cap_smaller_loss() -> None:
     )
     assert early_win > cap_largest > cap_smaller > late_loss
     assert late_loss < 0
+
+
+# -------------------------------------------------------- diplomacy and buildings
+
+
+def _reward_for(**events: int) -> float:
+    same = _stats()
+    return _step(_env(same, same, events=events)) - _step(_env(same, same))
+
+
+def test_breaking_an_alliance_is_heavily_charged() -> None:
+    assert _reward_for(alliances_broken=1) == pytest.approx(-env_module.BREAK_ALLIANCE_COST)
+
+
+def test_asking_a_tribe_for_an_alliance_costs() -> None:
+    assert _reward_for(tribe_alliance_asks=1) == pytest.approx(-env_module.TRIBE_ALLIANCE_COST)
+
+
+def test_idle_defense_posts_cost() -> None:
+    assert _reward_for(idle_defense_posts=1) == pytest.approx(-env_module.IDLE_DEFENSE_POST_COST)
+
+
+def test_the_first_cheap_cities_pay_the_most() -> None:
+    same = _stats()
+    first = _env(same, same, events={"cities_built": 1})
+    late = _env(same, same, events={"cities_built": 1}, cities_built=env_module.CHEAP_CITIES)
+    base = _step(_env(same, same))
+    assert _step(first) - base == pytest.approx(env_module.CITY_BONUS_FIRST)
+    assert first.cities_built == 1
+    assert _step(late) - base == pytest.approx(env_module.CITY_BONUS_LATER)
+
+
+def test_two_cities_in_one_step_straddling_the_cheap_ones() -> None:
+    same = _stats()
+    env = _env(same, same, events={"cities_built": 2}, cities_built=env_module.CHEAP_CITIES - 1)
+    gained = _step(env) - _step(_env(same, same))
+    assert gained == pytest.approx(env_module.CITY_BONUS_FIRST + env_module.CITY_BONUS_LATER)
+
+
+def _unit(uid: int, kind: str, owner: int = 1, building: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(id=uid, type=kind, ownerSmallID=owner, isUnderConstruction=building)
+
+
+def _events_env(after_units, after_attacks=(), before_attacks=()):
+    env = OpenFrontEnv.__new__(OpenFrontEnv)
+    env.viewer = 1
+    players = [
+        SimpleNamespace(id="me", smallID=1, type="HUMAN"),
+        SimpleNamespace(id="tribe", smallID=2, type="BOT"),
+        SimpleNamespace(id="nation", smallID=3, type="NATION"),
+    ]
+    before = SimpleNamespace(
+        players=players, units=[_unit(1, "City")], attacks=list(before_attacks)
+    )
+    after = SimpleNamespace(players=players, units=list(after_units), attacks=list(after_attacks))
+    env.game = SimpleNamespace(tick=after)
+    return env, before
+
+
+def test_events_from_intents() -> None:
+    env, before = _events_env([])
+    own = env._own_unit_ids(before)
+    assert (
+        env._events({"type": "breakAlliance", "recipient": "nation"}, before, own)[
+            "alliances_broken"
+        ]
+        == 1
+    )
+    assert (
+        env._events({"type": "allianceRequest", "recipient": "tribe"}, before, own)[
+            "tribe_alliance_asks"
+        ]
+        == 1
+    )
+    assert (
+        env._events({"type": "allianceExtension", "recipient": "tribe"}, before, own)[
+            "tribe_alliance_asks"
+        ]
+        == 1
+    )
+    assert (
+        env._events({"type": "allianceRequest", "recipient": "nation"}, before, own)[
+            "tribe_alliance_asks"
+        ]
+        == 0
+    )
+    assert env._events(None, before, own) == env_module._no_events()
+
+
+def test_events_count_only_new_buildings_it_started() -> None:
+    units = [
+        _unit(1, "City"),  # already had it
+        _unit(2, "City"),  # new, under construction: built
+        _unit(3, "City", building=False),  # new but finished: captured
+        _unit(4, "City", owner=3),  # someone else's
+        _unit(5, "Defense Post"),  # new, nobody attacking
+    ]
+    env, before = _events_env(units)
+    events = env._events(None, before, env._own_unit_ids(before))
+    assert events["cities_built"] == 1
+    assert events["idle_defense_posts"] == 1
+
+
+def test_a_defense_post_under_attack_is_free() -> None:
+    incoming = [SimpleNamespace(attackerSmallID=3, targetSmallID=1, retreating=False)]
+    env, before = _events_env([_unit(5, "Defense Post")], before_attacks=incoming)
+    assert env._events(None, before, env._own_unit_ids(before))["idle_defense_posts"] == 0
