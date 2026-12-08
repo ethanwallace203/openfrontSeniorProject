@@ -83,15 +83,26 @@ def _step(
 # ------------------------------------------------------------------ growth terms
 
 
+def _gold_term(before: float, after: float) -> float:
+    _, terms = _env(_stats(gold=before), _stats(gold=after))._reward(done=False, won=False)
+    return terms["gold"]
+
+
 def test_first_income_from_zero_gold_is_not_a_spike() -> None:
-    reward, terms = _env(_stats(gold=0.0), _stats(gold=1000.0))._reward(done=False, won=False)
-    assert terms["gold_growth"] == 0.0
-    assert abs(reward) < 1.0
+    assert 0.0 < _gold_term(0.0, 1000.0) < 0.1
 
 
-def test_gold_growth_from_a_nonzero_base_is_still_relative() -> None:
-    _, terms = _env(_stats(gold=1000.0), _stats(gold=2000.0))._reward(done=False, won=False)
-    assert terms["gold_growth"] == pytest.approx(1.0)
+def test_spending_and_regrowing_gold_nets_zero() -> None:
+    """gold_spent paid for the spend and gold_growth for the regrowth, so
+    build -> regrow -> build paid every cycle: a loss scored +8."""
+    spend = _gold_term(1_000_000.0, 0.0)
+    regrow = [_gold_term(g, g + 100_000.0) for g in range(0, 1_000_000, 100_000)]
+    assert spend < 0
+    assert spend + sum(regrow) == pytest.approx(0.0)
+
+
+def test_real_gold_growth_still_pays() -> None:
+    assert _gold_term(0.0, 200_000.0) == pytest.approx(math.log(21))
 
 
 def test_army_growth_from_a_tiny_base_is_capped() -> None:
@@ -512,3 +523,32 @@ def test_step_resets_the_idle_streak_while_building_up() -> None:
 
     assert streak_after(0.2 * MAX_TROOPS) == 0
     assert streak_after(0.9 * MAX_TROOPS) == 21
+
+
+@pytest.mark.parametrize(
+    ("level", "intent", "idle"),
+    [
+        (0.95, None, True),
+        (0.95, {"type": "build_unit"}, True),  # building doesn't excuse a full army
+        (0.95, {"type": "allianceRequest"}, True),
+        (0.95, {"type": "attack"}, False),
+        (0.95, {"type": "boat"}, False),
+        (0.75, None, True),  # between the lines: noops count, as before
+        (0.75, {"type": "build_unit"}, False),
+        (0.3, None, False),  # building up
+        (0.3, {"type": "build_unit"}, False),
+    ],
+)
+def test_what_counts_as_idle(level: float, intent: dict | None, idle: bool) -> None:
+    assert _idle_env(level * MAX_TROOPS, MAX_TROOPS, 0)._is_idle(intent) is idle
+
+
+def test_the_idle_cost_stops_at_a_per_game_cap() -> None:
+    same = _stats()
+    env = _env(same, same)
+    base = _step(_env(same, same))
+    total = 0.0
+    for streak in range(1, 1500):
+        env.prev, env.idle_streak = same, streak
+        total += base - _step(env)
+    assert total == pytest.approx(env_module.IDLE_COST_GAME_CAP)

@@ -117,8 +117,9 @@ PROMOTE_WIN_RATE = 0.6
 # a war, attack/provocation costs capped per game. 6: defense posts masked
 # past the allowance instead of charged. 7: city bonus for the first 10
 # only, attacks on tribes free, 10 tribes, no alliances with tribes
-# (masked).
-REWARD_VERSION = 7
+# (masked). 8: one telescoping gold term (no spend/regrow farm), full army
+# counts as idle without an attack, idle cost capped per game.
+REWARD_VERSION = 8
 # Games against stronger nations take longer to decide: 2000 steps (~33
 # minutes of game time) would cut more good games off at the cap, which
 # then judges them on land alone. Difficulties not listed use

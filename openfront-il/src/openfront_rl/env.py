@@ -20,18 +20,27 @@ from openfront_rl.board_stats import BoardStats, attack_targets
 # Terms (all are per-step changes, so passive growth is mostly handled by the
 # baseline subtraction in rl_train.py):
 #   tiles         log change in tiles owned (losses count too)
-#   gold_spent    fraction of gold spent this step (spending = building/acting)
-#   gold_growth   relative growth in gold (only increases count)
+#   gold          log change in GOLD_FLOOR + gold (spending counts as a
+#                 drop). Was two terms, gold_spent (pays for spending) and
+#                 gold_growth (pays for regrowth, increases only): build ->
+#                 regrow -> build paid on both sides every cycle, and passive
+#                 games that sat and built scored +8 on a loss and +48 at
+#                 29% of the map. A log change adds up to log(end / start)
+#                 over a game, so spending and regrowing nets zero.
 #   allies        number of new alliances this step
 #   army          log change in troops (losses count too)
 #   enemy_damage  relative drop in the tiles owned by enemies
 #   kills         number of enemies that died this step (approximate: it also
 #                 counts deaths the agent did not cause)
 PHASE_WEIGHTS = {
-    1: dict(tiles=1.0, gold_spent=0.1, gold_growth=0.5, allies=0.05, army=0.05, enemy_damage=0.05, kills=0.0),
-    2: dict(tiles=0.5, gold_spent=0.1, gold_growth=0.3, allies=0.5,  army=0.5,  enemy_damage=0.1,  kills=0.1),
-    3: dict(tiles=0.3, gold_spent=0.05, gold_growth=0.1, allies=0.1, army=0.2,  enemy_damage=1.0,  kills=2.0),
+    1: dict(tiles=1.0, gold=0.5, allies=0.05, army=0.05, enemy_damage=0.05, kills=0.0),
+    2: dict(tiles=0.5, gold=0.3, allies=0.5, army=0.5, enemy_damage=0.1, kills=0.1),
+    3: dict(tiles=0.3, gold=0.1, allies=0.1, army=0.2, enemy_damage=1.0, kills=2.0),
 }
+
+# Added to gold before taking the log, so going from 0 gold (every game
+# starts there) or spending down to ~0 isn't an unbounded swing.
+GOLD_FLOOR = 10_000.0
 
 # Terminal rewards, same in every phase. Sized against a whole game's growth
 # rewards (+10 to +80 per game measured): at 1.0 / 0.5 they were noise, and
@@ -93,6 +102,12 @@ _SEND_ACTIONS = ("attack", "boat")
 #   BUILDUP_LEVEL   noops while the army is below this share of max troops
 #                   don't count toward the idle cost: waiting to build up
 #                   for a big attack is the point, not stalling
+#   FULL_ARMY_LEVEL at or above this share of max troops, any step without
+#                   an attack or boat counts toward the idle cost, not just
+#                   noops: a full army barely regrows, so sitting on one
+#                   wastes it. Measured without it: games that took 12-29%
+#                   of the map early, then sat ~1400 steps at 86-91% of max
+#                   troops, building (which reset the idle count).
 # The attack and provocation costs stop at a per-game cap (*_CAP), so they
 # can never outweigh how the game ended (WIN_BONUS, LOSS_PENALTY).
 ATTACK_COST = 0.02
@@ -102,6 +117,7 @@ PROVOKE_COST_CAP = 15.0
 PROVOKE_RATIO = 0.5
 NATION_KILL_BONUS = 10.0
 BUILDUP_LEVEL = 0.6
+FULL_ARMY_LEVEL = 0.9
 
 # Diplomacy. Breaking an alliance makes the agent a traitor (a defense
 # penalty, and nations turn on it); measured, it sent 15-53 breakAlliance
@@ -149,6 +165,10 @@ LOG_CAP = math.log(1.0 + REL_CAP)
 IDLE_LIMIT = 15        # noops in a row allowed before punishing
 IDLE_COST = 0.02        # penalty per noop beyond the limit
 IDLE_COST_CAP = 20      # stop growing the penalty after this many extra noops
+# Per-game cap on the idle cost (see _charge), so it can't outweigh how the
+# game ended: with the full-army rule, ~1400 idle steps at up to 0.4 each
+# would be ~-500.
+IDLE_COST_GAME_CAP = 20.0
 
 # Phase boundaries
 LAND_CUTOFF = 0.02      # phase 2 starts when <= 2% of land is unowned
@@ -219,10 +239,8 @@ class OpenFrontEnv(gym.Env):
         return (self._observe() if self.encode_observations else None), {}
 
     def step(self, intent):  # intent: dict from decode_action, or None
-        # Idle counter: consecutive steps with no action. Any action resets
-        # it, and so does waiting while the army builds up (BUILDUP_LEVEL).
-        idle = intent is None and not self._building_up()
-        self.idle_streak = self.idle_streak + 1 if idle else 0
+        # Idle counter: consecutive idle steps (see _is_idle).
+        self.idle_streak = self.idle_streak + 1 if self._is_idle(intent) else 0
         self.reserve_breach = self._reserve_breach(intent)
         before = self.game.tick
         own_units = self._own_unit_ids(before)
@@ -320,12 +338,28 @@ class OpenFrontEnv(gym.Env):
                    if p.type == "NATION" and p.isAlive and p.smallID != self.viewer
                    and p.smallID not in alive_now and p.smallID in attacking)
 
-    def _building_up(self):
-        """Whether the army is below BUILDUP_LEVEL of the engine's max."""
+    def _army_level(self):
+        """Troops as a share of the engine's max; None when unknown."""
         agent = self.game.agent
         if agent is None or not agent.maxTroops:
+            return None
+        return float(agent.troops) / float(agent.maxTroops)
+
+    def _building_up(self):
+        """Whether the army is below BUILDUP_LEVEL of the engine's max."""
+        level = self._army_level()
+        return level is not None and level < BUILDUP_LEVEL
+
+    def _is_idle(self, intent):
+        """Whether this step counts toward the idle cost. With a full army
+        (FULL_ARMY_LEVEL) anything but an attack or boat is idle; otherwise
+        only a noop is, and not while the army builds up (BUILDUP_LEVEL)."""
+        if intent is not None and intent.get("type") in _SEND_ACTIONS:
             return False
-        return float(agent.troops) < BUILDUP_LEVEL * float(agent.maxTroops)
+        level = self._army_level()
+        if level is not None and level >= FULL_ARMY_LEVEL:
+            return True
+        return intent is None and not self._building_up()
 
     def _reserve_breach(self, intent):
         """How far below the reserve line (RESERVE of max troops) an
@@ -446,8 +480,10 @@ class OpenFrontEnv(gym.Env):
 
         terms = {
             "tiles": logchange(now["tiles"], prev["tiles"]),
-            "gold_spent": max(0.0, prev["gold"] - now["gold"]) / max(prev["gold"], 1.0),
-            "gold_growth": max(0.0, rel(now["gold"], prev["gold"])),
+            # Uncapped, unlike tiles and army: a cap would break the
+            # telescoping (spend capped at -LOG_CAP, regrow over many
+            # uncapped steps), and GOLD_FLOOR already bounds each step.
+            "gold": math.log((GOLD_FLOOR + now["gold"]) / (GOLD_FLOOR + prev["gold"])),
             "allies": float(max(0, now["allies"] - prev["allies"])),
             "army": logchange(now["troops"], prev["troops"]),
             "enemy_damage": max(0.0, -rel(now["enemy_tiles"], prev["enemy_tiles"])),
@@ -460,7 +496,7 @@ class OpenFrontEnv(gym.Env):
         # passes IDLE_LIMIT and grows with each extra noop (capped).
         if self.idle_streak > IDLE_LIMIT:
             extra = min(self.idle_streak - IDLE_LIMIT, IDLE_COST_CAP)
-            reward -= IDLE_COST * extra
+            reward -= self._charge("idle", IDLE_COST * extra, IDLE_COST_GAME_CAP)
 
         # Attacking from below the troop reserve.
         terms["reserve_breach"] = self.reserve_breach
