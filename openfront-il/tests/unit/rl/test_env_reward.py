@@ -60,6 +60,7 @@ def _env(
     env.reserve_breach = reserve_breach
     env.events = {**env_module._no_events(), **(events or {})}
     env.cities_built = cities_built
+    env.costs_paid = {}
     env.steps, env.max_steps, env.survival_paid = steps, max_steps, survival_paid
     env.viewer = 1
     agent = SimpleNamespace(troops=troops, maxTroops=max_troops, numTilesOwned=int(now["tiles"]))
@@ -451,6 +452,28 @@ def test_a_token_attack_on_a_nation_is_a_provocation() -> None:
     assert provocation("tribe", 100.0) == 0.0  # tribes don't count
     assert provocation(None, 100.0) == 0.0  # terra nullius
     assert provocation("nation", None) == 0.0  # the engine's default amount
+
+
+def test_attacking_a_nation_already_at_war_is_not_a_provocation() -> None:
+    """Charged on every small attack on a nation, a game at the step cap as
+    the largest (75% of the map) scored -526."""
+    intent = {"type": "attack", "targetID": "nation", "troops": 100.0}
+    assert _events_for(intent, before_attacks=[_attack(3)])["provocation"] == 0.0  # ours
+    assert _events_for(intent, before_attacks=[_attack(1, attacker=3)])["provocation"] == 0.0
+    # Someone else fighting the nation doesn't make it our war.
+    assert _events_for(intent, before_attacks=[_attack(3, attacker=2)])["provocation"] > 0.9
+
+
+def test_attack_and_provocation_costs_stop_at_a_per_game_cap() -> None:
+    same = _stats()
+    env = _env(same, same, events={"attacks_sent": 1, "provocation": 1.0})
+    base = _step(_env(same, same))
+    total = 0.0
+    for _ in range(2000):
+        env.prev = same
+        total += base - _step(env)
+    assert total == pytest.approx(env_module.ATTACK_COST_CAP + env_module.PROVOKE_COST_CAP)
+    assert total < env_module.LOSS_PENALTY
 
 
 def test_a_provocation_counts_only_the_troops_it_has() -> None:

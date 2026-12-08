@@ -110,8 +110,9 @@ PROMOTE_WIN_RATE = 0.6
 # Bump when env.py's reward changes, so best.pt's score starts over.
 # 3: diplomacy and building terms. 4: decisive attacks (attack, provoke and
 # nation-kill terms, no idle cost while building up), defense posts by land,
-# reserve cost 1.5, proportional step cap.
-REWARD_VERSION = 4
+# reserve cost 1.5, proportional step cap. 5: provocation only for starting
+# a war, attack/provocation costs capped per game.
+REWARD_VERSION = 5
 # Games against stronger nations take longer to decide: 2000 steps (~33
 # minutes of game time) would cut more good games off at the cap, which
 # then judges them on land alone. Difficulties not listed use

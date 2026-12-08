@@ -77,15 +77,25 @@ _SEND_ACTIONS = ("attack", "boat")
 # when provoked, so a small attack on one takes a sliver of land and starts
 # a war that drains the army for hundreds of steps.
 #   ATTACK_COST     every attack/boat sent: fewer, bigger ones
-#   PROVOKE_COST    an attack on a nation smaller than PROVOKE_RATIO of the
-#                   nation's troops, scaled by how far short it falls (a
-#                   token attack costs nearly all of it). Tribes are free.
+#   PROVOKE_COST    an attack that starts a war with a nation (no attack
+#                   either way between them going into the step) and is
+#                   smaller than PROVOKE_RATIO of the nation's troops,
+#                   scaled by how far short it falls (a token attack costs
+#                   nearly all of it). Tribes are free, and so is
+#                   reinforcing a war already on: charged on every small
+#                   attack on a nation, a game that ended at the step cap
+#                   as the largest (75% of the map) scored -526, far below
+#                   any loss.
 #   NATION_KILL     a nation that died while the agent was attacking it
 #   BUILDUP_LEVEL   noops while the army is below this share of max troops
 #                   don't count toward the idle cost: waiting to build up
 #                   for a big attack is the point, not stalling
+# The attack and provocation costs stop at a per-game cap (*_CAP), so they
+# can never outweigh how the game ended (WIN_BONUS, LOSS_PENALTY).
 ATTACK_COST = 0.02
+ATTACK_COST_CAP = 10.0
 PROVOKE_COST = 1.0
+PROVOKE_COST_CAP = 15.0
 PROVOKE_RATIO = 0.5
 NATION_KILL_BONUS = 10.0
 BUILDUP_LEVEL = 0.6
@@ -159,6 +169,7 @@ class OpenFrontEnv(gym.Env):
         self.reserve_breach = 0.0
         self.events = _no_events()
         self.cities_built = 0
+        self.costs_paid = {}  # per-game totals of the capped costs (_charge)
         self.ticks_per_step = ticks_per_step
         self.cell_factor = cell_factor
         self.encode_observations = encode_observations
@@ -188,6 +199,7 @@ class OpenFrontEnv(gym.Env):
         self.reserve_breach = 0.0
         self.events = _no_events()
         self.cities_built = 0
+        self.costs_paid = {}
         self.prev = self._stats()
         self.board = BoardStats.start(self.game.tick, self.viewer, self.land_tiles, RESERVE)
         return (self._observe() if self.encode_observations else None), {}
@@ -273,13 +285,17 @@ class OpenFrontEnv(gym.Env):
         return events
 
     def _provocation(self, intent, before):
-        """How weak an attack on a nation is against the nation's army: 0
-        at PROVOKE_RATIO of its troops or more, up to 1 for a token attack.
-        0 for tribes, terra nullius, or the engine's default amount (None)."""
+        """How weak an attack that starts a war with a nation is against the
+        nation's army: 0 at PROVOKE_RATIO of its troops or more, up to 1 for
+        a token attack. 0 for tribes, terra nullius, the engine's default
+        amount (None), or a nation it's already at war with."""
         target = next((p for p in before.players if p.id == intent.get("targetID")), None)
         sent = intent.get("troops")
         if target is None or target.type != "NATION" or sent is None:
             return 0.0
+        pair = {self.viewer, target.smallID}
+        if any({a.attackerSmallID, a.targetSmallID} == pair for a in before.attacks):
+            return 0.0  # already at war: reinforcing, not provoking
         me = next((p for p in before.players if p.smallID == self.viewer), None)
         if me is not None:
             sent = min(float(sent), float(me.troops))  # can't send more than it has
@@ -450,8 +466,9 @@ class OpenFrontEnv(gym.Env):
         reward -= TRIBE_ALLIANCE_COST * ev["tribe_alliance_asks"]
 
         # Attacks: fewer, bigger ones, no poking nations, finish them off.
-        reward -= ATTACK_COST * ev["attacks_sent"]
-        reward -= PROVOKE_COST * ev["provocation"]
+        reward -= self._charge("attacks", ATTACK_COST * ev["attacks_sent"], ATTACK_COST_CAP)
+        reward -= self._charge("provocation", PROVOKE_COST * ev["provocation"],
+                               PROVOKE_COST_CAP)
         reward += NATION_KILL_BONUS * ev["nations_killed"]
 
         # Buildings: cities first, defense posts only in proportion to land.
@@ -479,6 +496,13 @@ class OpenFrontEnv(gym.Env):
 
         self.prev = now
         return reward, terms
+
+    def _charge(self, name, cost, cap):
+        """``cost``, cut to what's left of this game's ``cap`` for ``name``."""
+        paid = self.costs_paid.get(name, 0.0)
+        cost = max(0.0, min(cost, cap - paid))
+        self.costs_paid[name] = paid + cost
+        return cost
 
     def close(self):
         self.game.close()
