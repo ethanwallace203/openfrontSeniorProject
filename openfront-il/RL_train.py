@@ -54,6 +54,8 @@ from openfront_il.features.observation_encoder import SPATIAL_CHANNELS, decode_t
 from openfront_il.models.checkpoint_format import load_checkpoint, save_checkpoint
 from openfront_rl.env import OpenFrontEnv
 from openfront_rl.masks import (
+    keep_reserve,
+    keep_reserve_actions,
     limit_defense_posts,
     no_alliance_with_last_rival,
     no_boats_when_drained,
@@ -136,7 +138,10 @@ PROMOTE_WIN_RATE = 0.6
 # reserve cost capped per game (troop donations masked). 11: the step cap
 # pays by share of the map / 80% even as the largest (it allied the last
 # nations once it led and sat out the cap); no alliance requests or
-# extensions once only one other player is alive (masked).
+# extensions once only one other player is alive (masked); after the land
+# grab, attacks and boats can't take the army below the reserve (amounts
+# masked, and no attack/boat when no amount fits), so the capped reserve
+# cost only applies during the land grab.
 REWARD_VERSION = 11
 # Games against stronger nations take longer to decide: 2000 steps (~33
 # minutes of game time) would cut more good games off at the cap, which
@@ -256,6 +261,7 @@ class StepRecord:
     player: int | None = None
     player_mask: np.ndarray | None = None
     bucket: int | None = None
+    amount_mask: np.ndarray | None = None
 
 
 # ---------------------------------------------------------------- torch helpers
@@ -314,6 +320,7 @@ def act_and_record(agent: PolicyAgent, tick, land_tiles: int | None = None):
     action_mask = agent.action_type_mask(inputs, legality, me, tick.spawnPhase, boats)
     action_mask = no_donations(no_boats_when_drained(action_mask, me))
     action_mask = no_alliance_with_last_rival(action_mask, tick, me)
+    action_mask = keep_reserve_actions(action_mask, tick, me, land_tiles)
     if not action_mask.any():
         return None, None
 
@@ -379,8 +386,13 @@ def act_and_record(agent: PolicyAgent, tick, land_tiles: int | None = None):
     amount = None
     if name in AMOUNT_ACTION_TYPES:
         amount_logits = out["amount"][0]
-        bucket = sample(amount_logits, np.ones(len(amount_logits), dtype=bool))
-        record.bucket = bucket
+        amount_mask = keep_reserve(
+            np.ones(len(amount_logits), dtype=bool), action, tick, me, land_tiles
+        )
+        if not amount_mask.any():
+            return record, None
+        bucket = sample(amount_logits, amount_mask)
+        record.bucket, record.amount_mask = bucket, amount_mask
         amount = decode_amount_bucket(
             action, bucket, viewer_troops=me.troops, viewer_gold=float(me.gold)
         )
@@ -499,7 +511,8 @@ def evaluate(
     lp = add(lp, out["unit_type"], "unit", lambda r: r.unit_mask)
     lp = add(lp, out["tile_target"].reshape(count, -1), "cell", lambda r: r.cell_mask)
     lp = add(lp, out["target_player"], "player", padded_player_mask)
-    lp = add(lp, out["amount"], "bucket", lambda r: np.ones(amount_count, dtype=bool))
+    lp = add(lp, out["amount"], "bucket", lambda r: (
+        np.ones(amount_count, dtype=bool) if r.amount_mask is None else r.amount_mask))
     return lp, entropy, values
 
 

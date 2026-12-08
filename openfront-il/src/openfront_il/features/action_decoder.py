@@ -95,9 +95,12 @@ class ActionDecoder:
       return mask
 
    def choose_amount(
-      self, amount_logits: np.ndarray, action_type: int, viewer: PlayerScalars
+      self, amount_logits: np.ndarray, action_type: int, viewer: PlayerScalars,
+      amount_mask: np.ndarray | None = None,
    ) -> float | None:
-      mask = np.ones(len(amount_logits), dtype=bool)
+      """``amount_mask``: which amount buckets may be picked (all if None);
+      None back when none may."""
+      mask = np.ones(len(amount_logits), dtype=bool) if amount_mask is None else amount_mask
       bucket = self.mask_choice(amount_logits, mask)
       if bucket is None:
          return None

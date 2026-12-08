@@ -366,6 +366,11 @@ class PolicyAgent:
     ) -> np.ndarray:
         return mask
 
+    def limit_amounts(
+        self, mask: np.ndarray, action_index: int, tick: TickSnapshot, me: Any
+    ) -> np.ndarray:
+        return mask
+
     def choose_action_type(
         self, logits: dict[str, np.ndarray], mask: np.ndarray
     ) -> int | None:
@@ -478,7 +483,14 @@ class PolicyAgent:
 
         amount: float | None = None
         if action in AMOUNT_ACTION_TYPES:
-            amount = decoder.choose_amount(arguments["amount"], action_index, me)
+            amount_mask = self.limit_amounts(
+                np.ones(len(arguments["amount"]), dtype=bool), action_index, tick, me
+            )
+            amount = decoder.choose_amount(arguments["amount"], action_index, me, amount_mask)
+            if amount is None:
+                return Decision(
+                    action=action, intent=None, unit=unit, target_small_id=target, tile=tile
+                )
 
         encoded = EncodedAction(
             action_type=action_index,

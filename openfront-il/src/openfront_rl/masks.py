@@ -16,12 +16,19 @@ from typing import Any
 import numpy as np
 
 from openfront_il.agent.play import PolicyAgent
-from openfront_il.features.action_encoder import ACTION_TYPES, UNIT_TYPES
+from openfront_il.features.action_encoder import (
+    ACTION_TYPES,
+    AMOUNT_BUCKET_VALUES,
+    UNIT_TYPES,
+)
 from openfront_il.features.observation_encoder import decode_terrain, spatial_channel
-from openfront_rl.env import _IS_LAND_BIT, RESERVE, defense_posts_allowed
+from openfront_rl.env import _IS_LAND_BIT, LAND_CUTOFF, RESERVE, defense_posts_allowed
 
 DEFENSE_POST = UNIT_TYPES.index("Defense Post")
+ATTACK = ACTION_TYPES.index("attack")
 BOAT = ACTION_TYPES.index("boat")
+_SENDS = (ATTACK, BOAT)
+_BUCKET_SHARES = np.asarray(AMOUNT_BUCKET_VALUES)
 DONATE_TROOPS = ACTION_TYPES.index("donate_troops")
 DONATE_GOLD = ACTION_TYPES.index("donate_gold")
 _ALLIANCE_ASKS = frozenset(
@@ -133,6 +140,53 @@ def no_alliance_with_last_rival(action_mask: np.ndarray, tick, me) -> np.ndarray
     return limited
 
 
+def land_grab_over(tick, land_tiles: int | None) -> bool:
+    """Whether at most LAND_CUTOFF of the map's land is unowned (env's
+    phase 2 line). False when ``land_tiles`` is unknown."""
+    if not land_tiles:
+        return False
+    owned = sum(p.numTilesOwned for p in tick.players)
+    return max(0, land_tiles - owned) <= LAND_CUTOFF * land_tiles
+
+
+def reserve_amounts(me) -> np.ndarray:
+    """Bool per amount bucket: whether sending that share of the army
+    leaves at least RESERVE of the engine's max troops at home. All True
+    when the max isn't known."""
+    max_troops = getattr(me, "maxTroops", None)
+    if not max_troops:
+        return np.ones(len(_BUCKET_SHARES), dtype=bool)
+    left = float(me.troops) * (1.0 - _BUCKET_SHARES)
+    return left >= RESERVE * float(max_troops)
+
+
+def keep_reserve_actions(action_mask: np.ndarray, tick, me, land_tiles: int | None
+                         ) -> np.ndarray:
+    """``action_mask`` without attack and boat when, once the land grab is
+    over, no amount would leave the reserve at home (see keep_reserve).
+    Unchanged during the land grab, so expansion stays fast."""
+    if not any(action_mask[i] for i in _SENDS) or not land_grab_over(tick, land_tiles):
+        return action_mask
+    if reserve_amounts(me).any():
+        return action_mask
+    limited = action_mask.copy()
+    limited[list(_SENDS)] = False
+    return limited
+
+
+def keep_reserve(amount_mask: np.ndarray, action: int, tick, me, land_tiles: int | None
+                 ) -> np.ndarray:
+    """``amount_mask`` for an attack or boat without the amounts that would
+    take the army below the reserve, once the land grab is over. Measured
+    with the reserve cost capped at -25 a game: the cap was hit in 3 games
+    of 4, after which draining was free; peaks of 59-73% of the map with
+    the army below the reserve 46-81% of the game, each one overrun by the
+    nation. Unchanged for other actions and during the land grab."""
+    if action not in _SENDS or not land_grab_over(tick, land_tiles):
+        return amount_mask
+    return amount_mask & reserve_amounts(me)
+
+
 def land_tiles_of(header) -> int:
     """The map's land tiles (for the defense-post allowance)."""
     return int(((decode_terrain(header) >> _IS_LAND_BIT) & 1).sum())
@@ -150,7 +204,11 @@ class RLMaskedAgent(PolicyAgent):
 
     def limit_action_types(self, mask: np.ndarray, tick: Any, me: Any) -> np.ndarray:
         mask = no_donations(no_boats_when_drained(mask, me))
+        mask = keep_reserve_actions(mask, tick, me, self.land_tiles)
         return no_alliance_with_last_rival(mask, tick, me)
+
+    def limit_amounts(self, mask: np.ndarray, action: int, tick: Any, me: Any) -> np.ndarray:
+        return keep_reserve(mask, action, tick, me, self.land_tiles)
 
     def limit_units(self, mask: np.ndarray, tick: Any, me: Any) -> np.ndarray:
         return limit_defense_posts(mask, tick, me, self.land_tiles)

@@ -11,7 +11,11 @@ import pytest
 pytest.importorskip("gymnasium")
 
 from openfront_il.agent.play import PolicyAgent  # noqa: E402
-from openfront_il.features.action_encoder import ACTION_TYPES, UNIT_TYPES  # noqa: E402
+from openfront_il.features.action_encoder import (  # noqa: E402
+    ACTION_TYPES,
+    AMOUNT_BUCKET_VALUES,
+    UNIT_TYPES,
+)
 from openfront_il.features.observation_encoder import SPATIAL_CHANNELS  # noqa: E402
 from openfront_rl import masks  # noqa: E402
 
@@ -125,6 +129,51 @@ def test_no_alliances_once_only_one_rival_is_left() -> None:
     assert mask[asks].all()  # the caller's mask isn't changed
 
 
+def _board(unowned: int, land: int = 1000) -> SimpleNamespace:
+    """A tick whose players own all but ``unowned`` of ``land`` tiles."""
+    return SimpleNamespace(players=[SimpleNamespace(numTilesOwned=land - unowned)])
+
+
+def test_the_land_grab_is_over_at_2_percent_unowned() -> None:
+    assert not masks.land_grab_over(_board(unowned=21), 1000)
+    assert masks.land_grab_over(_board(unowned=20), 1000)
+    assert not masks.land_grab_over(_board(unowned=0), None)  # no land count
+
+
+def test_after_the_land_grab_attacks_keep_the_reserve_at_home() -> None:
+    ones = np.ones(len(AMOUNT_BUCKET_VALUES), dtype=bool)
+    attack, boat = masks.ATTACK, masks.BOAT
+    half = SimpleNamespace(troops=50_000.0, maxTroops=100_000.0)  # 50% of max
+    after = _board(unowned=0)
+
+    allowed = masks.keep_reserve(ones, attack, after, half, 1000)
+    shares = np.asarray(AMOUNT_BUCKET_VALUES)
+    # 50k * (1 - share) >= 30k  <=>  share <= 0.4
+    assert (allowed == (shares <= 0.4)).all()
+    assert (masks.keep_reserve(ones, boat, after, half, 1000) == allowed).all()
+
+    during = _board(unowned=500)
+    assert masks.keep_reserve(ones, attack, during, half, 1000).all()  # land grab: free
+    build = ACTION_TYPES.index("build_unit")
+    assert masks.keep_reserve(ones, build, after, half, 1000).all()
+    unknown = SimpleNamespace(troops=50_000.0, maxTroops=None)
+    assert masks.keep_reserve(ones, attack, after, unknown, 1000).all()
+
+
+def test_after_the_land_grab_no_attacks_from_below_the_reserve() -> None:
+    mask = np.ones(len(ACTION_TYPES), dtype=bool)
+    after, during = _board(unowned=0), _board(unowned=500)
+    low = SimpleNamespace(troops=30_500.0, maxTroops=100_000.0)  # even 2.5% breaks it
+    ok = SimpleNamespace(troops=60_000.0, maxTroops=100_000.0)
+
+    limited = masks.keep_reserve_actions(mask, after, low, 1000)
+    assert not limited[masks.ATTACK] and not limited[masks.BOAT]
+    assert limited.sum() == mask.sum() - 2  # nothing else taken out
+    assert masks.keep_reserve_actions(mask, after, ok, 1000)[masks.ATTACK]
+    assert masks.keep_reserve_actions(mask, during, low, 1000)[masks.ATTACK]
+    assert mask[masks.ATTACK]  # the caller's mask isn't changed
+
+
 # ------------------------------------------------- the agent used for local play
 
 
@@ -143,17 +192,24 @@ def test_the_plain_agent_adds_no_masks() -> None:
     assert agent.limit_units(mask, None, me) is mask
     assert agent.limit_tiles(mask, None, "build_unit", "Atom Bomb") is mask
     assert agent.limit_players(mask, 0, np.array([]), None) is mask
+    assert agent.limit_amounts(mask, masks.ATTACK, None, me) is mask
 
 
 def test_the_rl_agent_applies_the_training_masks() -> None:
     agent = _agent(masks.RLMaskedAgent)
     drained = SimpleNamespace(smallID=1, troops=1.0, maxTroops=100_000.0, numTilesOwned=10)
-    one_rival = SimpleNamespace(players=[SimpleNamespace(smallID=1, isAlive=True),
-                                         SimpleNamespace(smallID=2, isAlive=True)])
+    one_rival = SimpleNamespace(players=[
+        SimpleNamespace(smallID=1, isAlive=True, numTilesOwned=10),
+        SimpleNamespace(smallID=2, isAlive=True, numTilesOwned=990),  # land grab over
+    ])
     actions = agent.limit_action_types(np.ones(len(ACTION_TYPES), dtype=bool), one_rival, drained)
     assert not actions[masks.BOAT] and not actions[masks.DONATE_TROOPS]
     assert not actions[masks.DONATE_GOLD]
     assert not actions[ACTION_TYPES.index("allianceExtension")]
+    assert not actions[masks.ATTACK]  # drained after the land grab
+    amounts = agent.limit_amounts(np.ones(len(AMOUNT_BUCKET_VALUES), dtype=bool),
+                                  masks.ATTACK, one_rival, drained)
+    assert not amounts.any()
 
     posts = SimpleNamespace(units=[SimpleNamespace(ownerSmallID=1, type="Defense Post")])
     units = agent.limit_units(np.ones(len(UNIT_TYPES), dtype=bool), posts, drained)
