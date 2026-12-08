@@ -50,7 +50,11 @@ from openfront_il.features.action_encoder import (
     decode_amount_bucket,
     encode_tile_target_mask,
 )
-from openfront_il.features.observation_encoder import SPATIAL_CHANNELS, decode_tile_state
+from openfront_il.features.observation_encoder import (
+    SPATIAL_CHANNELS,
+    decode_tile_state,
+    spatial_channel,
+)
 from openfront_il.models.checkpoint_format import load_checkpoint, save_checkpoint
 from openfront_rl.env import OpenFrontEnv, defense_posts_allowed
 
@@ -118,8 +122,11 @@ PROMOTE_WIN_RATE = 0.6
 # past the allowance instead of charged. 7: city bonus for the first 10
 # only, attacks on tribes free, 10 tribes, no alliances with tribes
 # (masked). 8: one telescoping gold term (no spend/regrow farm), full army
-# counts as idle without an attack, idle cost capped per game.
-REWARD_VERSION = 8
+# counts as idle without an attack, idle cost capped per game. 9: at a full
+# army only attacks of 25%+ of its troops count as acting, step cap pays by
+# share of the map / 80%, nukes masked off targets that would hit its own
+# or an ally's land.
+REWARD_VERSION = 9
 # Games against stronger nations take longer to decide: 2000 steps (~33
 # minutes of game time) would cut more good games off at the cap, which
 # then judges them on land alone. Difficulties not listed use
@@ -301,6 +308,40 @@ def limit_defense_posts(unit_mask: np.ndarray, tick, me, land_tiles: int | None)
     return limited
 
 
+# Outer blast radius in tiles (Config.ts nukeMagnitudes). MIRV: one
+# warhead's, around the target; its warheads land all over the target
+# player's land, so this only keeps it off targets right on the border.
+NUKE_BLAST_RADIUS = {"Atom Bomb": 30, "Hydrogen Bomb": 100, "MIRV": 18}
+
+
+def near_friendly_land(spatial: np.ndarray, radius: int) -> np.ndarray:
+    """``(H, W)`` bool: tiles within ``radius`` (a square, so a little more
+    than the round blast) of land the agent or an ally owns."""
+    friendly = spatial_channel(spatial, "owned_by_viewer") | spatial_channel(
+        spatial, "owned_by_ally"
+    )
+    height, width = friendly.shape
+    total = np.zeros((height + 1, width + 1), dtype=np.int64)
+    total[1:, 1:] = friendly.cumsum(0).cumsum(1)  # summed-area table
+    ys, xs = np.arange(height), np.arange(width)
+    y0, y1 = np.clip(ys - radius, 0, height), np.clip(ys + radius + 1, 0, height)
+    x0, x1 = np.clip(xs - radius, 0, width), np.clip(xs + radius + 1, 0, width)
+    box = (total[np.ix_(y1, x1)] - total[np.ix_(y0, x1)]
+           - total[np.ix_(y1, x0)] + total[np.ix_(y0, x0)])
+    return box > 0
+
+
+def no_friendly_fire(tile_mask: np.ndarray, spatial: np.ndarray, unit: str) -> np.ndarray:
+    """``tile_mask`` without nuke targets whose blast would reach the
+    agent's or an ally's land (an ally nuked breaks the alliance).
+    Unchanged for anything that isn't a nuke. Measured: its nukes were
+    landing on its own territory."""
+    radius = NUKE_BLAST_RADIUS.get(unit)
+    if radius is None:
+        return tile_mask
+    return tile_mask & ~near_friendly_land(spatial, radius)
+
+
 _ALLIANCE_ASKS = frozenset(
     ACTION_TYPES.index(name) for name in ("allianceRequest", "allianceExtension")
 )
@@ -361,6 +402,8 @@ def act_and_record(agent: PolicyAgent, tick, land_tiles: int | None = None):
             tile_mask = boat_tile_mask(inputs.spatial, owner_id)
         else:
             tile_mask = encode_tile_target_mask(inputs.spatial, action, unit_index)
+            if name == "build_unit":
+                tile_mask = no_friendly_fire(tile_mask, inputs.spatial, UNIT_TYPES[unit_index])
         tile_logits = out["tile_target"][0]
         coarse_h, coarse_w = tile_logits.shape
         blocks = tile_mask[: coarse_h * factor, : coarse_w * factor].reshape(

@@ -337,6 +337,38 @@ def test_tribes_cant_be_asked_for_an_alliance() -> None:
     assert rl_train.no_tribe_alliances(mask, attack, ids, tick).tolist() == [True, True, False]
 
 
+def _spatial(mine: np.ndarray, ally: np.ndarray | None = None) -> np.ndarray:
+    spatial = np.zeros((len(rl_train.SPATIAL_CHANNELS), *mine.shape), dtype=np.uint8)
+    spatial[rl_train.SPATIAL_CHANNELS.index("owned_by_viewer")] = mine
+    if ally is not None:
+        spatial[rl_train.SPATIAL_CHANNELS.index("owned_by_ally")] = ally
+    return spatial
+
+
+def test_near_friendly_land_is_a_square_around_own_and_ally_land() -> None:
+    mine = np.zeros((10, 10), dtype=bool)
+    mine[0, 0] = True
+    ally = np.zeros((10, 10), dtype=bool)
+    ally[9, 9] = True
+    near = rl_train.near_friendly_land(_spatial(mine, ally), radius=2)
+    assert near[:3, :3].all() and near[7:, 7:].all()
+    assert near.sum() == 18  # two 3x3 corners of a 5x5 square
+    assert not near[5, 5]
+
+
+def test_nukes_cant_be_aimed_where_the_blast_reaches_its_own_land() -> None:
+    """Measured: its nukes were landing on its own territory."""
+    mine = np.zeros((100, 100), dtype=bool)
+    mine[:, :20] = True  # its land: the first 20 columns
+    spatial = _spatial(mine)
+    targets = ~mine  # anywhere not its own, as encode_tile_target_mask allows
+    atom = rl_train.no_friendly_fire(targets, spatial, "Atom Bomb")
+    assert not atom[:, :50].any()  # within 30 of column 19
+    assert atom[:, 50:].all()
+    assert not rl_train.no_friendly_fire(targets, spatial, "Hydrogen Bomb").any()  # 100 tiles
+    assert (rl_train.no_friendly_fire(targets, spatial, "City") == targets).all()
+
+
 def test_harder_levels_get_longer_games(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rl_train, "STEPS_BY_DIFFICULTY", {"Hard": 3000})
     assert rl_train.steps_for(("Hard", "default"), 2000) == 3000

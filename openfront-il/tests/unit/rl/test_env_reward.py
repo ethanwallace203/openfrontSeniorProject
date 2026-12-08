@@ -50,6 +50,7 @@ def _env(
     others_tiles: int = 10,
     events: dict[str, int] | None = None,
     cities_built: int = 0,
+    land_tiles: int = 10_000,
 ) -> OpenFrontEnv:
     """An env with no engine behind it: _reward only needs prev, the phase,
     the idle streak, the reserve breach, this step's events, the step count,
@@ -63,6 +64,7 @@ def _env(
     env.costs_paid = {}
     env.steps, env.max_steps, env.survival_paid = steps, max_steps, survival_paid
     env.viewer = 1
+    env.land_tiles = land_tiles
     agent = SimpleNamespace(troops=troops, maxTroops=max_troops, numTilesOwned=int(now["tiles"]))
     players = [_player(1, int(now["tiles"])), _player(2, others_tiles)]
     env.game = SimpleNamespace(
@@ -240,27 +242,33 @@ def test_a_loss_takes_back_the_survival_bonus() -> None:
     assert lost == pytest.approx(-env_module.LOSS_PENALTY - 17.0)
 
 
-def test_step_cap_keeps_the_survival_bonus_in_proportion_to_land() -> None:
-    """48% vs 52% used to lose all of it, the same as 5% vs 80%."""
+def test_step_cap_keeps_the_survival_bonus_by_progress_to_the_win() -> None:
+    """Measured against the leader's land, a 31% vs 40% stalemate kept 78%
+    (+40.6, almost half a win). Now: share of the map / 80%."""
     paid = 39.98
     bonus = env_module.SURVIVAL_BONUS
     total = paid + bonus  # what it has collected after this step
 
-    def at_cap(mine: int, leader: int) -> float:
-        env = _env(_stats(tiles=mine), _stats(tiles=mine), others_tiles=leader, survival_paid=paid)
+    def at_cap(mine: int, leader: int) -> float:  # tiles of a 1000-tile map
+        env = _env(_stats(tiles=mine), _stats(tiles=mine), others_tiles=leader,
+                   survival_paid=paid, land_tiles=1000)
         return _step(env, truncated=True)
 
-    assert at_cap(5000, 4000) == pytest.approx(bonus)  # largest: keeps it all
-    assert at_cap(48, 52) == pytest.approx(bonus - total * (1 - 48 / 52))
-    assert at_cap(5, 80) == pytest.approx(bonus - total * (1 - 5 / 80))
-    assert at_cap(48, 52) > at_cap(5, 80)
+    assert at_cap(460, 370) == pytest.approx(bonus)  # largest: keeps it all
+    assert at_cap(310, 400) == pytest.approx(bonus - total * (1 - 0.31 / 0.8))  # keeps 39%
+    assert at_cap(480, 520) == pytest.approx(bonus - total * (1 - 0.48 / 0.8))  # keeps 60%
+    assert at_cap(480, 520) > at_cap(310, 400) > at_cap(50, 800)
 
 
-def test_land_ratio() -> None:
-    assert _env(_stats(), _stats(tiles=30), others_tiles=60).land_ratio() == pytest.approx(0.5)
-    assert _env(_stats(), _stats(tiles=90), others_tiles=60).land_ratio() == 1.0
-    assert _env(_stats(), _stats(tiles=0), others_tiles=60).land_ratio() == 0.0
-    assert _env(_stats(), _stats(tiles=10), others_tiles=0).land_ratio() == 1.0
+def test_progress_to_win() -> None:
+    def progress(mine: int, other: int) -> float:
+        return _env(_stats(), _stats(tiles=mine), others_tiles=other,
+                    land_tiles=1000).progress_to_win()
+
+    assert progress(400, 500) == pytest.approx(0.5)
+    assert progress(310, 400) == pytest.approx(0.3875)
+    assert progress(300, 200) == 1.0  # the largest
+    assert progress(0, 500) == 0.0
 
 
 def test_outcomes_are_ordered_win_cap_largest_cap_smaller_loss() -> None:
@@ -531,10 +539,14 @@ def test_step_resets_the_idle_streak_while_building_up() -> None:
         (0.95, None, True),
         (0.95, {"type": "build_unit"}, True),  # building doesn't excuse a full army
         (0.95, {"type": "allianceRequest"}, True),
-        (0.95, {"type": "attack"}, False),
-        (0.95, {"type": "boat"}, False),
+        # A full army: only a real attack (25%+ of its troops) counts.
+        (0.95, {"type": "attack", "troops": 0.30 * 0.95 * MAX_TROOPS}, False),
+        (0.95, {"type": "boat", "troops": 0.25 * 0.95 * MAX_TROOPS}, False),
+        (0.95, {"type": "attack", "troops": 0.10 * 0.95 * MAX_TROOPS}, True),  # a poke
+        (0.95, {"type": "attack", "troops": None}, True),  # engine default
         (0.75, None, True),  # between the lines: noops count, as before
         (0.75, {"type": "build_unit"}, False),
+        (0.75, {"type": "attack", "troops": 0.05 * 0.75 * MAX_TROOPS}, False),
         (0.3, None, False),  # building up
         (0.3, {"type": "build_unit"}, False),
     ],

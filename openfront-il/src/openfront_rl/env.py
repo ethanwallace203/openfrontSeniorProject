@@ -54,10 +54,13 @@ GOLD_FLOOR = 10_000.0
 #                   winning early is never worth less than hanging on
 #   loss            -LOSS_PENALTY, and the survival bonus it collected is
 #                   taken back
-#   step cap        keeps the survival bonus in proportion to its land
-#                   against the biggest other player's (all of it as the
-#                   largest). All-or-nothing scored 48% vs 52% the same as
-#                   5% vs 80%.
+#   step cap        keeps the survival bonus in proportion to how close it
+#                   got to winning: its share of the map / WIN_SHARE (all
+#                   of it as the largest). All-or-nothing scored 48% vs 52%
+#                   the same as 5% vs 80%; measured against the leader's
+#                   land instead, a 31% vs 40% stalemate kept 78% (+40.6,
+#                   almost half a win).
+WIN_SHARE = 0.8         # the engine's win condition: 80% of the land
 WIN_BONUS = 30.0
 LOSS_PENALTY = 30.0     # eliminated, or someone else won
 
@@ -108,6 +111,10 @@ _SEND_ACTIONS = ("attack", "boat")
 #                   wastes it. Measured without it: games that took 12-29%
 #                   of the map early, then sat ~1400 steps at 86-91% of max
 #                   troops, building (which reset the idle count).
+#                   Only an attack/boat sending at least REAL_ATTACK_SHARE
+#                   of its troops counts: with any attack counting, games
+#                   sat at 31-34% of the map for ~1600 steps making 550-620
+#                   small attacks that gained nothing.
 # The attack and provocation costs stop at a per-game cap (*_CAP), so they
 # can never outweigh how the game ended (WIN_BONUS, LOSS_PENALTY).
 ATTACK_COST = 0.02
@@ -118,6 +125,7 @@ PROVOKE_RATIO = 0.5
 NATION_KILL_BONUS = 10.0
 BUILDUP_LEVEL = 0.6
 FULL_ARMY_LEVEL = 0.9
+REAL_ATTACK_SHARE = 0.25
 
 # Diplomacy. Breaking an alliance makes the agent a traitor (a defense
 # penalty, and nations turn on it); measured, it sent 15-53 breakAlliance
@@ -352,14 +360,25 @@ class OpenFrontEnv(gym.Env):
 
     def _is_idle(self, intent):
         """Whether this step counts toward the idle cost. With a full army
-        (FULL_ARMY_LEVEL) anything but an attack or boat is idle; otherwise
-        only a noop is, and not while the army builds up (BUILDUP_LEVEL)."""
-        if intent is not None and intent.get("type") in _SEND_ACTIONS:
-            return False
+        (FULL_ARMY_LEVEL) anything but a real attack or boat (sending at
+        least REAL_ATTACK_SHARE of its troops) is idle; otherwise any
+        attack or boat counts as acting, and only a noop is idle, and not
+        while the army builds up (BUILDUP_LEVEL)."""
+        sends = intent is not None and intent.get("type") in _SEND_ACTIONS
         level = self._army_level()
         if level is not None and level >= FULL_ARMY_LEVEL:
-            return True
+            return not (sends and self._real_attack(intent))
+        if sends:
+            return False
         return intent is None and not self._building_up()
+
+    def _real_attack(self, intent):
+        """Whether an attack/boat sends at least REAL_ATTACK_SHARE of the
+        army. The engine's default amount (None) doesn't count."""
+        sent, agent = intent.get("troops"), self.game.agent
+        if sent is None or agent is None or agent.troops <= 0:
+            return False
+        return float(sent) >= REAL_ATTACK_SHARE * float(agent.troops)
 
     def _reserve_breach(self, intent):
         """How far below the reserve line (RESERVE of max troops) an
@@ -392,15 +411,14 @@ class OpenFrontEnv(gym.Env):
         others = [p.numTilesOwned for p in players if p.smallID != self.viewer]
         return mine > 0 and mine >= max(others, default=0)
 
-    def land_ratio(self):
-        """The agent's tiles over the biggest other player's, capped at 1
-        (1 as the largest, 0 with no land)."""
+    def progress_to_win(self):
+        """How close the agent got to winning, 0 to 1: its share of the
+        land / WIN_SHARE, and 1 as the largest player."""
+        if self.is_largest():
+            return 1.0
         players = self.game.tick.players
         mine = next((p.numTilesOwned for p in players if p.smallID == self.viewer), 0)
-        leader = max((p.numTilesOwned for p in players if p.smallID != self.viewer), default=0)
-        if mine <= 0:
-            return 0.0
-        return 1.0 if leader <= 0 else min(1.0, mine / leader)
+        return min(1.0, mine / max(self.land_tiles, 1) / WIN_SHARE)
 
     def _stats(self):
         """Snapshot of the numbers the reward compares from step to step."""
@@ -537,7 +555,7 @@ class OpenFrontEnv(gym.Env):
         elif done:
             reward -= LOSS_PENALTY + self.survival_paid
         elif truncated:
-            reward -= self.survival_paid * (1.0 - self.land_ratio())
+            reward -= self.survival_paid * (1.0 - self.progress_to_win())
 
         self.prev = now
         return reward, terms
