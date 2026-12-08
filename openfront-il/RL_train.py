@@ -56,8 +56,8 @@ from openfront_rl.env import OpenFrontEnv
 from openfront_rl.masks import (
     limit_defense_posts,
     no_boats_when_drained,
-    no_friendly_fire,
     no_donations,
+    no_friendly_fire,
     no_tribe_alliances,
 )
 
@@ -133,8 +133,10 @@ PROMOTE_WIN_RATE = 0.6
 # army only attacks of 25%+ of its troops count as acting, step cap pays by
 # share of the map / 80%, nukes masked off targets that would hit its own
 # or an ally's land. 10: free waiting while building up only in phase 3,
-# reserve cost capped per game (troop donations masked).
-REWARD_VERSION = 10
+# reserve cost capped per game (troop donations masked). 11: the step cap
+# pays by share of the map / 80% even as the largest (it allied the last
+# nations once it led and sat out the cap).
+REWARD_VERSION = 11
 # Games against stronger nations take longer to decide: 2000 steps (~33
 # minutes of game time) would cut more good games off at the cap, which
 # then judges them on land alone. Difficulties not listed use

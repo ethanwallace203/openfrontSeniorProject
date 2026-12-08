@@ -254,7 +254,10 @@ def test_step_cap_keeps_the_survival_bonus_by_progress_to_the_win() -> None:
                    survival_paid=paid, land_tiles=1000)
         return _step(env, truncated=True)
 
-    assert at_cap(460, 370) == pytest.approx(bonus)  # largest: keeps it all
+    # The largest keeps only its share too: allied and leading at the cap
+    # isn't a win.
+    assert at_cap(460, 370) == pytest.approx(bonus - total * (1 - 0.46 / 0.8))
+    assert at_cap(800, 100) == pytest.approx(bonus)  # 80% of the map: keeps it all
     assert at_cap(310, 400) == pytest.approx(bonus - total * (1 - 0.31 / 0.8))  # keeps 39%
     assert at_cap(480, 520) == pytest.approx(bonus - total * (1 - 0.48 / 0.8))  # keeps 60%
     assert at_cap(480, 520) > at_cap(310, 400) > at_cap(50, 800)
@@ -267,7 +270,8 @@ def test_progress_to_win() -> None:
 
     assert progress(400, 500) == pytest.approx(0.5)
     assert progress(310, 400) == pytest.approx(0.3875)
-    assert progress(300, 200) == 1.0  # the largest
+    assert progress(300, 200) == pytest.approx(0.375)  # the largest: still its share
+    assert progress(900, 50) == 1.0  # capped at 1
     assert progress(0, 500) == 0.0
 
 
@@ -282,10 +286,13 @@ def test_outcomes_are_ordered_win_cap_largest_cap_smaller_loss() -> None:
         won=True,
     )
     early_win += env_module.SURVIVAL_BONUS * 299
-    cap_largest = full + _step(_env(same, same, others_tiles=0, survival_paid=full), truncated=True)
-    cap_smaller = full + _step(
-        _env(same, same, others_tiles=10_000, survival_paid=full), truncated=True
-    )
+    def at_cap(tiles: int, others: int) -> float:
+        held = _stats(tiles=tiles)
+        env = _env(held, held, others_tiles=others, survival_paid=full, land_tiles=1000)
+        return full + _step(env, truncated=True)
+
+    cap_largest = at_cap(600, 300)
+    cap_smaller = at_cap(200, 700)
     late_loss = full + _step(
         _env(same, same, alive=False, survival_paid=full), done=True, won=False
     )

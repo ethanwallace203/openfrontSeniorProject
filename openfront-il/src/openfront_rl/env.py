@@ -46,8 +46,8 @@ GOLD_FLOOR = 10_000.0
 # rewards (+10 to +80 per game measured): at 1.0 / 0.5 they were noise, and
 # the agent learned to spam attacks for growth and die (80 losses of 80).
 #
-# Order of outcomes, best first: win > step cap as the largest player >
-# step cap smaller than someone > loss. Measured before this ordering: a
+# Order of outcomes, best first: win > step cap with more of the map >
+# step cap with less > loss. Measured before this ordering: a
 # game that clung on at 426 tiles to the step cap scored +101.7, more than
 # any win (+59 to +62), and losses at 0 tiles still scored +18 to +52.
 #   win             WIN_BONUS + the survival bonus for the steps left, so
@@ -56,7 +56,7 @@ GOLD_FLOOR = 10_000.0
 #                   taken back
 #   step cap        keeps the survival bonus in proportion to how close it
 #                   got to winning: its share of the map / WIN_SHARE (all
-#                   of it as the largest). All-or-nothing scored 48% vs 52%
+#                   of it only at WIN_SHARE, even as the largest). All-or-nothing scored 48% vs 52%
 #                   the same as 5% vs 80%; measured against the leader's
 #                   land instead, a 31% vs 40% stalemate kept 78% (+40.6,
 #                   almost half a win).
@@ -424,9 +424,10 @@ class OpenFrontEnv(gym.Env):
 
     def progress_to_win(self):
         """How close the agent got to winning, 0 to 1: its share of the
-        land / WIN_SHARE, and 1 as the largest player."""
-        if self.is_largest():
-            return 1.0
+        land / WIN_SHARE. Being the largest doesn't count as 1: measured, it
+        allied the last nations once it led and sat out the step cap, which
+        kept the whole survival bonus. Now a stalemate at 55% keeps 69%, so
+        the rest has to be taken, by letting alliances run out and attacking."""
         players = self.game.tick.players
         mine = next((p.numTilesOwned for p in players if p.smallID == self.viewer), 0)
         return min(1.0, mine / max(self.land_tiles, 1) / WIN_SHARE)
