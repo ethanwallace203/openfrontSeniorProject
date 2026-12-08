@@ -187,7 +187,7 @@ def test_gae_for_a_finished_game_and_one_cut_off_by_the_step_cap(monkeypatch: py
 
 def test_first_ppo_pass_starts_at_the_policy_that_played(monkeypatch: pytest.MonkeyPatch) -> None:
     """One minibatch holding every step: its ratio is measured before any
-    optimizer step, so it must be exactly 1 — no KL, nothing clipped."""
+    optimizer step, so it must be exactly 1 â€” no KL, nothing clipped."""
     _ppo_settings(monkeypatch, PPO_EPOCHS=1, PPO_MINIBATCH=1000, UPDATE_BATCH=4)
     torch.manual_seed(0)
     policy = _tiny_policy()
@@ -297,101 +297,6 @@ def test_curriculum_stays_on_its_last_level(monkeypatch: pytest.MonkeyPatch) -> 
     assert not curriculum.record([True] * 8)
     assert curriculum.level == 2
     assert curriculum.is_last
-
-
-def test_defense_posts_are_masked_once_it_has_its_allowance() -> None:
-    from types import SimpleNamespace
-
-    post = rl_train.DEFENSE_POST
-    mask = np.ones(len(rl_train.UNIT_TYPES), dtype=bool)
-    me = SimpleNamespace(smallID=1, numTilesOwned=200)  # 20% of 1000: 4 allowed
-
-    def limited(posts: int, owner: int = 1, land: int | None = 1000) -> np.ndarray:
-        units = [SimpleNamespace(ownerSmallID=owner, type="Defense Post") for _ in range(posts)]
-        units.append(SimpleNamespace(ownerSmallID=1, type="City"))
-        return rl_train.limit_defense_posts(mask, SimpleNamespace(units=units), me, land)
-
-    assert limited(3)[post]
-    assert not limited(4)[post]
-    assert limited(4).sum() == mask.sum() - 1  # nothing else taken out
-    assert limited(10, owner=2)[post]  # someone else's posts don't count
-    assert limited(10, land=None)[post]  # no land count: no limit
-    assert mask[post]  # the caller's mask isn't changed
-
-
-def test_tribes_cant_be_asked_for_an_alliance() -> None:
-    from types import SimpleNamespace
-
-    tick = SimpleNamespace(
-        players=[
-            SimpleNamespace(smallID=2, type="BOT"),
-            SimpleNamespace(smallID=3, type="NATION"),
-        ]
-    )
-    ids = np.array([2, 3, 0])  # 0: padding
-    mask = np.array([True, True, False])
-    for name in ("allianceRequest", "allianceExtension"):
-        action = rl_train.ACTION_TYPES.index(name)
-        assert rl_train.no_tribe_alliances(mask, action, ids, tick).tolist() == [False, True, False]
-    attack = rl_train.ACTION_TYPES.index("attack")
-    assert rl_train.no_tribe_alliances(mask, attack, ids, tick).tolist() == [True, True, False]
-
-
-def _spatial(mine: np.ndarray, ally: np.ndarray | None = None) -> np.ndarray:
-    spatial = np.zeros((len(rl_train.SPATIAL_CHANNELS), *mine.shape), dtype=np.uint8)
-    spatial[rl_train.SPATIAL_CHANNELS.index("owned_by_viewer")] = mine
-    if ally is not None:
-        spatial[rl_train.SPATIAL_CHANNELS.index("owned_by_ally")] = ally
-    return spatial
-
-
-def test_near_friendly_land_is_a_square_around_own_and_ally_land() -> None:
-    mine = np.zeros((10, 10), dtype=bool)
-    mine[0, 0] = True
-    ally = np.zeros((10, 10), dtype=bool)
-    ally[9, 9] = True
-    near = rl_train.near_friendly_land(_spatial(mine, ally), radius=2)
-    assert near[:3, :3].all() and near[7:, 7:].all()
-    assert near.sum() == 18  # two 3x3 corners of a 5x5 square
-    assert not near[5, 5]
-
-
-def test_nukes_cant_be_aimed_where_the_blast_reaches_its_own_land() -> None:
-    """Measured: its nukes were landing on its own territory."""
-    mine = np.zeros((100, 100), dtype=bool)
-    mine[:, :20] = True  # its land: the first 20 columns
-    spatial = _spatial(mine)
-    targets = ~mine  # anywhere not its own, as encode_tile_target_mask allows
-    atom = rl_train.no_friendly_fire(targets, spatial, "Atom Bomb")
-    assert not atom[:, :50].any()  # within 30 of column 19
-    assert atom[:, 50:].all()
-    assert not rl_train.no_friendly_fire(targets, spatial, "Hydrogen Bomb").any()  # 100 tiles
-    assert (rl_train.no_friendly_fire(targets, spatial, "City") == targets).all()
-
-
-def test_no_boats_while_the_army_is_below_the_reserve() -> None:
-    from types import SimpleNamespace
-
-    mask = np.ones(len(rl_train.ACTION_TYPES), dtype=bool)
-    boat = rl_train.BOAT
-
-    def limited(troops: float, max_troops: float | None = 100_000.0) -> np.ndarray:
-        me = SimpleNamespace(troops=troops, maxTroops=max_troops)
-        return rl_train.no_boats_when_drained(mask, me)
-
-    assert not limited(29_000.0)[boat]  # below the 30% line
-    assert limited(29_000.0).sum() == mask.sum() - 1  # nothing else taken out
-    assert limited(30_000.0)[boat]
-    assert limited(5_000.0, max_troops=None)[boat]  # no engine max: no limit
-    assert mask[boat]  # the caller's mask isn't changed
-
-
-def test_troop_donations_are_masked() -> None:
-    mask = np.ones(len(rl_train.ACTION_TYPES), dtype=bool)
-    limited = rl_train.no_troop_donations(mask)
-    assert not limited[rl_train.DONATE_TROOPS]
-    assert limited.sum() == mask.sum() - 1
-    assert mask[rl_train.DONATE_TROOPS]  # the caller's mask isn't changed
 
 
 def test_harder_levels_get_longer_games(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -347,6 +347,25 @@ class PolicyAgent:
             mask[build] = False
         return mask
 
+    # Extra masks a subclass may add on top of the rules above (RL training
+    # adds its own: openfront_rl/masks.py RLMaskedAgent). Each gets the
+    # mask act() would use and returns the one to use; here, unchanged.
+    def limit_action_types(self, mask: np.ndarray, tick: TickSnapshot, me: Any) -> np.ndarray:
+        return mask
+
+    def limit_units(self, mask: np.ndarray, tick: TickSnapshot, me: Any) -> np.ndarray:
+        return mask
+
+    def limit_tiles(
+        self, mask: np.ndarray, inputs: ModelInputs, action: str, unit: str | None
+    ) -> np.ndarray:
+        return mask
+
+    def limit_players(
+        self, mask: np.ndarray, action_index: int, candidate_ids: np.ndarray, tick: TickSnapshot
+    ) -> np.ndarray:
+        return mask
+
     def choose_action_type(
         self, logits: dict[str, np.ndarray], mask: np.ndarray
     ) -> int | None:
@@ -402,6 +421,7 @@ class PolicyAgent:
             1 for u in tick.units if u.ownerSmallID == me.smallID and u.type == "Transport"
         )
         mask = self.action_type_mask(inputs, legality, me, tick.spawnPhase, boats_at_sea)
+        mask = self.limit_action_types(mask, tick, me)
         action_index = self.choose_action_type(logits, mask)
         if action_index is None:
             return Decision(action="noop", intent=None)
@@ -420,9 +440,10 @@ class PolicyAgent:
         unit_index = UNIT_TYPES.index("none")
         unit: str | None = None
         if action == "build_unit":
-            chosen_unit = decoder.mask_choice(
-                logits["unit_type"], buildable_unit_mask(decoder, legality, inputs.spatial)
+            unit_mask = self.limit_units(
+                buildable_unit_mask(decoder, legality, inputs.spatial), tick, me
             )
+            chosen_unit = decoder.mask_choice(logits["unit_type"], unit_mask)
             if chosen_unit is None:
                 return Decision(action=action, intent=None)
             unit_index = chosen_unit
@@ -435,6 +456,7 @@ class PolicyAgent:
                 tile_mask = boat_tile_mask(inputs.spatial, owner_id)
             else:
                 tile_mask = encode_tile_target_mask(inputs.spatial, action_index, unit_index)
+            tile_mask = self.limit_tiles(tile_mask, inputs, action, unit)
             tile = decoder.choose_tile(arguments["tile_target"], tile_mask)
             if tile is None:
                 return Decision(action=action, intent=None, unit=unit)
@@ -444,7 +466,12 @@ class PolicyAgent:
             target = decoder.choose_target_player(
                 arguments["target_player"],
                 inputs.candidate_ids,
-                player_target_mask(legality, inputs.candidate_ids, action_index),
+                self.limit_players(
+                    player_target_mask(legality, inputs.candidate_ids, action_index),
+                    action_index,
+                    inputs.candidate_ids,
+                    tick,
+                ),
             )
             if target is None:
                 return Decision(action=action, intent=None, unit=unit, tile=tile)

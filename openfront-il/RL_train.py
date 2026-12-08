@@ -50,13 +50,16 @@ from openfront_il.features.action_encoder import (
     decode_amount_bucket,
     encode_tile_target_mask,
 )
-from openfront_il.features.observation_encoder import (
-    SPATIAL_CHANNELS,
-    decode_tile_state,
-    spatial_channel,
-)
+from openfront_il.features.observation_encoder import SPATIAL_CHANNELS, decode_tile_state
 from openfront_il.models.checkpoint_format import load_checkpoint, save_checkpoint
-from openfront_rl.env import RESERVE, OpenFrontEnv, defense_posts_allowed
+from openfront_rl.env import OpenFrontEnv
+from openfront_rl.masks import (
+    limit_defense_posts,
+    no_boats_when_drained,
+    no_friendly_fire,
+    no_donations,
+    no_tribe_alliances,
+)
 
 
 CHECKPOINT_DIR = DEFAULT_CHECKPOINT.parent
@@ -295,103 +298,6 @@ def action_logits(out) -> torch.Tensor:
 
 # ---------------------------------------------------------------- rollout step
 
-DEFENSE_POST = UNIT_TYPES.index("Defense Post")
-
-
-def limit_defense_posts(unit_mask: np.ndarray, tick, me, land_tiles: int | None) -> np.ndarray:
-    """``unit_mask`` with Defense Post taken out once the agent owns its
-    allowance (env.defense_posts_allowed; posts under construction count).
-    Unchanged when ``land_tiles`` is unknown."""
-    if not land_tiles or not unit_mask[DEFENSE_POST]:
-        return unit_mask
-    posts = sum(1 for u in tick.units
-                if u.ownerSmallID == me.smallID and u.type == "Defense Post")
-    if posts < defense_posts_allowed(me.numTilesOwned, land_tiles):
-        return unit_mask
-    limited = unit_mask.copy()
-    limited[DEFENSE_POST] = False
-    return limited
-
-
-# Outer blast radius in tiles (Config.ts nukeMagnitudes). MIRV: one
-# warhead's, around the target; its warheads land all over the target
-# player's land, so this only keeps it off targets right on the border.
-NUKE_BLAST_RADIUS = {"Atom Bomb": 30, "Hydrogen Bomb": 100, "MIRV": 18}
-
-
-def near_friendly_land(spatial: np.ndarray, radius: int) -> np.ndarray:
-    """``(H, W)`` bool: tiles within ``radius`` (a square, so a little more
-    than the round blast) of land the agent or an ally owns."""
-    friendly = spatial_channel(spatial, "owned_by_viewer") | spatial_channel(
-        spatial, "owned_by_ally"
-    )
-    height, width = friendly.shape
-    total = np.zeros((height + 1, width + 1), dtype=np.int64)
-    total[1:, 1:] = friendly.cumsum(0).cumsum(1)  # summed-area table
-    ys, xs = np.arange(height), np.arange(width)
-    y0, y1 = np.clip(ys - radius, 0, height), np.clip(ys + radius + 1, 0, height)
-    x0, x1 = np.clip(xs - radius, 0, width), np.clip(xs + radius + 1, 0, width)
-    box = (total[np.ix_(y1, x1)] - total[np.ix_(y0, x1)]
-           - total[np.ix_(y1, x0)] + total[np.ix_(y0, x0)])
-    return box > 0
-
-
-def no_friendly_fire(tile_mask: np.ndarray, spatial: np.ndarray, unit: str) -> np.ndarray:
-    """``tile_mask`` without nuke targets whose blast would reach the
-    agent's or an ally's land (an ally nuked breaks the alliance).
-    Unchanged for anything that isn't a nuke. Measured: its nukes were
-    landing on its own territory."""
-    radius = NUKE_BLAST_RADIUS.get(unit)
-    if radius is None:
-        return tile_mask
-    return tile_mask & ~near_friendly_land(spatial, radius)
-
-
-BOAT = ACTION_TYPES.index("boat")
-
-
-def no_boats_when_drained(action_mask: np.ndarray, me) -> np.ndarray:
-    """``action_mask`` without boats while the army is below the reserve
-    line (env.RESERVE of the engine's max troops). Measured at Medium with
-    one nation: 246-347 boats in 671-940 decisions, the army averaging
-    13-17% of max, and the nation walking over it. Unchanged when the
-    engine's max isn't known."""
-    max_troops = getattr(me, "maxTroops", None)
-    if not max_troops or not action_mask[BOAT] or me.troops >= RESERVE * max_troops:
-        return action_mask
-    limited = action_mask.copy()
-    limited[BOAT] = False
-    return limited
-
-
-DONATE_TROOPS = ACTION_TYPES.index("donate_troops")
-
-
-def no_troop_donations(action_mask: np.ndarray) -> np.ndarray:
-    """``action_mask`` without donate_troops: troops given away are troops
-    thrown out (measured: up to 56 donations a game, while losing)."""
-    if not action_mask[DONATE_TROOPS]:
-        return action_mask
-    limited = action_mask.copy()
-    limited[DONATE_TROOPS] = False
-    return limited
-
-
-_ALLIANCE_ASKS = frozenset(
-    ACTION_TYPES.index(name) for name in ("allianceRequest", "allianceExtension")
-)
-
-
-def no_tribe_alliances(player_mask: np.ndarray, action: int, candidate_ids, tick) -> np.ndarray:
-    """``player_mask`` with tribes (bots) taken out for alliance requests and
-    extensions: an alliance with a tribe only stops the agent taking its
-    land. Unchanged for every other action."""
-    if action not in _ALLIANCE_ASKS:
-        return player_mask
-    tribes = [p.smallID for p in tick.players if p.type == "BOT"]
-    return player_mask & ~np.isin(candidate_ids, tribes)
-
-
 def act_and_record(agent: PolicyAgent, tick, land_tiles: int | None = None):
     """Samples one decision. Returns (StepRecord | None, intent | None).
     ``land_tiles``: the map's land, for the defense-post limit."""
@@ -403,7 +309,7 @@ def act_and_record(agent: PolicyAgent, tick, land_tiles: int | None = None):
 
     boats = sum(1 for u in tick.units if u.ownerSmallID == me.smallID and u.type == "Transport")
     action_mask = agent.action_type_mask(inputs, legality, me, tick.spawnPhase, boats)
-    action_mask = no_troop_donations(no_boats_when_drained(action_mask, me))
+    action_mask = no_donations(no_boats_when_drained(action_mask, me))
     if not action_mask.any():
         return None, None
 

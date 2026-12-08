@@ -7,7 +7,10 @@ in `engine/bridge/src/liveGame.ts`. See scripts/README.md.
 Usage:
     python scripts/06_play_live.py [--checkpoint PATH] [--map Onion] [--bots 4]
         [--difficulty Medium] [--games 1] [--seed S] [--greedy] [--temperature 1.0]
-        [--noop-penalty 0.0] [--max-steps 5000] [--no-save] [--verbose]
+        [--noop-penalty 0.0] [--rl-masks] [--max-steps 5000] [--no-save] [--verbose]
+
+For an RL checkpoint, pass --rl-masks --noop-penalty 3.5 to play it by the
+rules it trains under (a mask blocks a habit, it doesn't unlearn it).
 """
 
 import argparse
@@ -36,6 +39,12 @@ def main() -> None:
         default=0.0,
         help="subtract this from the noop logit, making the agent act more often",
     )
+    parser.add_argument(
+        "--rl-masks",
+        action="store_true",
+        help="apply RL training's masks (defense-post limit, no troop donations, no tribe "
+        "alliances, no boats while drained, nuke blast check) - use for RL checkpoints",
+    )
     parser.add_argument("--max-steps", type=int, default=5000)
     parser.add_argument("--no-save", action="store_true")
     parser.add_argument("--verbose", action="store_true", help="log every intent sent")
@@ -48,7 +57,13 @@ def main() -> None:
         print(f"no checkpoint found at {args.checkpoint} - run scripts/04_train_bc.py first")
         return
 
-    agent = PolicyAgent.from_checkpoint(
+    if args.rl_masks:
+        from openfront_rl.masks import RLMaskedAgent
+
+        agent_class: type[PolicyAgent] = RLMaskedAgent
+    else:
+        agent_class = PolicyAgent
+    agent = agent_class.from_checkpoint(
         args.checkpoint,
         greedy=args.greedy,
         temperature=args.temperature,
