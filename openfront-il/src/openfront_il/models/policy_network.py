@@ -102,12 +102,18 @@ class PolicyNetwork(nn.Module):
         player_valid: Tensor,
         action_type: Tensor | None = None,
         candidate_cells: Tensor | None = None,
+        return_hidden: bool = False,
     ) -> dict[str, Tensor]:
         """``candidate_cells`` ``[B, H', W']`` (long): which candidate owns
         each feature-map cell, ``-1`` for none — from
         ``observation_encoder.encode_candidate_cells``. Omitted, every
         candidate's territory features are zero (the head then scores on
-        scalar features alone)."""
+        scalar features alone).
+
+        ``return_hidden``: also return ``"hidden"`` ``[B, hidden_dim]``, the
+        state summary every head reads before any action conditioning — what
+        an RL value head reads. Off by default, so the output stays exactly
+        the five heads."""
         if flat.dim() != 2 or flat.shape[1] != self.flat_dim:
             raise ValueError(f"expected flat shape [B, {self.flat_dim}], got {tuple(flat.shape)}")
         if player_features.dim() != 3 or player_features.shape[2] != self.player_feature_dim:
@@ -142,13 +148,16 @@ class PolicyNetwork(nn.Module):
             ~player_valid, torch.finfo(player_logits.dtype).min
         )
 
-        return {
+        outputs = {
             "action_type": action_type_logits,
             "unit_type": self.unit_type_head(hidden),
             "tile_target": tile_logits,
             "target_player": player_logits,
             "amount": self.amount_head(context),
         }
+        if return_hidden:
+            outputs["hidden"] = hidden
+        return outputs
 
     def _territory_features(
         self, feature_map: Tensor, candidate_cells: Tensor | None, candidate_count: int

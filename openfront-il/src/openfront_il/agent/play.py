@@ -40,6 +40,7 @@ from openfront_il.features.action_encoder import (
     encode_legality_mask,
     encode_player_target_mask,
     encode_tile_target_mask,
+    has_tile_target,
 )
 from openfront_il.features.observation_encoder import (
     SPATIAL_CHANNELS,
@@ -200,7 +201,7 @@ def buildable_unit_mask(
     build = _ACTION_INDEX["build_unit"]
     mask = decoder.encode_unit_type_mask(legality)
     for unit in np.flatnonzero(mask):
-        if not encode_tile_target_mask(spatial, build, int(unit)).any():
+        if not has_tile_target(spatial, build, int(unit)):
             mask[unit] = False
     return mask
 
@@ -337,13 +338,37 @@ class PolicyAgent:
         if mask[boat] and (
             boats_at_sea >= MAX_BOATS_AT_SEA
             or not has_coast(inputs.spatial)
-            or not encode_tile_target_mask(inputs.spatial, boat, 0).any()
+            or not has_tile_target(inputs.spatial, boat, 0)
         ):
             mask[boat] = False
 
         build = _ACTION_INDEX["build_unit"]
         if mask[build] and not buildable_unit_mask(self._decoder, legality, inputs.spatial).any():
             mask[build] = False
+        return mask
+
+    # Extra masks a subclass may add on top of the rules above (RL training
+    # adds its own: openfront_rl/masks.py RLMaskedAgent). Each gets the
+    # mask act() would use and returns the one to use; here, unchanged.
+    def limit_action_types(self, mask: np.ndarray, tick: TickSnapshot, me: Any) -> np.ndarray:
+        return mask
+
+    def limit_units(self, mask: np.ndarray, tick: TickSnapshot, me: Any) -> np.ndarray:
+        return mask
+
+    def limit_tiles(
+        self, mask: np.ndarray, inputs: ModelInputs, action: str, unit: str | None
+    ) -> np.ndarray:
+        return mask
+
+    def limit_players(
+        self, mask: np.ndarray, action_index: int, candidate_ids: np.ndarray, tick: TickSnapshot
+    ) -> np.ndarray:
+        return mask
+
+    def limit_amounts(
+        self, mask: np.ndarray, action_index: int, tick: TickSnapshot, me: Any
+    ) -> np.ndarray:
         return mask
 
     def choose_action_type(
@@ -401,6 +426,7 @@ class PolicyAgent:
             1 for u in tick.units if u.ownerSmallID == me.smallID and u.type == "Transport"
         )
         mask = self.action_type_mask(inputs, legality, me, tick.spawnPhase, boats_at_sea)
+        mask = self.limit_action_types(mask, tick, me)
         action_index = self.choose_action_type(logits, mask)
         if action_index is None:
             return Decision(action="noop", intent=None)
@@ -419,9 +445,10 @@ class PolicyAgent:
         unit_index = UNIT_TYPES.index("none")
         unit: str | None = None
         if action == "build_unit":
-            chosen_unit = decoder.mask_choice(
-                logits["unit_type"], buildable_unit_mask(decoder, legality, inputs.spatial)
+            unit_mask = self.limit_units(
+                buildable_unit_mask(decoder, legality, inputs.spatial), tick, me
             )
+            chosen_unit = decoder.mask_choice(logits["unit_type"], unit_mask)
             if chosen_unit is None:
                 return Decision(action=action, intent=None)
             unit_index = chosen_unit
@@ -434,6 +461,7 @@ class PolicyAgent:
                 tile_mask = boat_tile_mask(inputs.spatial, owner_id)
             else:
                 tile_mask = encode_tile_target_mask(inputs.spatial, action_index, unit_index)
+            tile_mask = self.limit_tiles(tile_mask, inputs, action, unit)
             tile = decoder.choose_tile(arguments["tile_target"], tile_mask)
             if tile is None:
                 return Decision(action=action, intent=None, unit=unit)
@@ -443,14 +471,26 @@ class PolicyAgent:
             target = decoder.choose_target_player(
                 arguments["target_player"],
                 inputs.candidate_ids,
-                player_target_mask(legality, inputs.candidate_ids, action_index),
+                self.limit_players(
+                    player_target_mask(legality, inputs.candidate_ids, action_index),
+                    action_index,
+                    inputs.candidate_ids,
+                    tick,
+                ),
             )
             if target is None:
                 return Decision(action=action, intent=None, unit=unit, tile=tile)
 
         amount: float | None = None
         if action in AMOUNT_ACTION_TYPES:
-            amount = decoder.choose_amount(arguments["amount"], action_index, me)
+            amount_mask = self.limit_amounts(
+                np.ones(len(arguments["amount"]), dtype=bool), action_index, tick, me
+            )
+            amount = decoder.choose_amount(arguments["amount"], action_index, me, amount_mask)
+            if amount is None:
+                return Decision(
+                    action=action, intent=None, unit=unit, target_small_id=target, tile=tile
+                )
 
         encoded = EncodedAction(
             action_type=action_index,

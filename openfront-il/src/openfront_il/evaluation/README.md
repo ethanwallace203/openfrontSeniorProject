@@ -31,13 +31,13 @@ violation rate, and writes a short markdown report.
 
 ## Success criteria this package reports against
 
-Per `docs/imitation_learning_plan.md`, this prototype's success criterion
+Per `docs/imitation_learning_plan.md`, the IL stage's success criterion
 is **not** "does it win games" — it's "does it predict expert actions
-above a baseline, and is the checkpoint loadable by a follow-on RL stage."
+above a baseline, and is the checkpoint loadable by the RL stage."
 `held_out_report.py`'s output should make both of those legible: report a
 trivial baseline (e.g. most-common-action-per-head) alongside the model's
 accuracy, and include a checkpoint-schema-version line confirming it loaded
-via the same `checkpoint_format.py` a later RL stage would use.
+via the same `checkpoint_format.py` the RL stage uses.
 
 ## Style
 

@@ -59,8 +59,11 @@
                          └───────────────────┬───────────────────────┘
                                               ▼
                          ┌─────────────────────────────────────────┐
-                         │  docs/rl_handoff.md: what a later RL      │
-                         │  stage reuses from this checkpoint        │
+                         │  RL_train.py + src/openfront_rl/          │
+                         │  PPO fine-tuning in live engine games,    │
+                         │  starting from the IL checkpoint          │
+                         │  (what is reused: docs/rl_handoff.md)     │
+                         │  -> latest.pt, best.pt                    │
                          └─────────────────────────────────────────┘
 ```
 
@@ -98,11 +101,14 @@ no persistent process at all) since we don't need interactive step/reset.
 **Exception — live play.** Running the trained policy in a game *does*
 need interactive reset/step: the policy must see tick N before choosing
 the intents that shape tick N+1. That is confined to
-`src/openfront_il/env/`, which drives `engine/bridge/src/ilDaemon.ts` as a
-subprocess over stdio (never importing engine code). The daemon builds its
+two Python clients, each driving a Node subprocess over stdio (never
+importing engine code): `src/openfront_il/agent/live_game.py` runs
+`engine/bridge/src/liveGame.ts` and is what RL training and
+`scripts/06_play_live.py` use; `src/openfront_il/env/` runs
+`engine/bridge/src/ilDaemon.ts`. Both build their
 observations with the same `buildTickSnapshot` that writes the training
 snapshots, so the file boundary's guarantee — one well-defined observation
-format — still holds. The offline pipeline above is unchanged. See
+format — still holds. The offline IL pipeline above is unchanged. See
 `src/openfront_il/env/README.md` and `docs/live_play_plan.md`.
 
 ## Design decisions carried over from prior art
@@ -116,8 +122,8 @@ format — still holds. The offline pipeline above is unchanged. See
   Each head is masked by a legality mask recorded at replay time. See
   `src/openfront_il/features/README.md` and `models/README.md`.
 - **Checkpoint reuse boundary**: the spatial encoder and action heads BC
-  trains are meant to be reused by a later RL stage; anything BC never
-  trains (e.g. a value head) is reinitialized. See `docs/rl_handoff.md`.
+  trains are the RL stage's starting weights, and PPO fine-tunes them. What
+  BC never trains (the value head) starts from scratch in `RL_train.py`. See `docs/rl_handoff.md`.
 
 ## Dependency direction (enforced, not aspirational)
 
@@ -129,6 +135,6 @@ training           ──X──▶  evaluation
 
 Arrows marked X must never exist. If a change seems to need one, the
 responsibility is in the wrong layer — restructure instead of adding the
-import. See coding standards in the project root prompt / `pyproject.toml` jkn,u ioudgfyj
+import. See coding standards in the project root prompt / `pyproject.toml`
 lint config for how this is enforced (import-linter style layering checks
 are a natural addition once the layers stabilize).

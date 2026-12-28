@@ -259,19 +259,6 @@ def _terrain_bits(header: SnapshotHeader) -> np.ndarray:
     return bits
 
 
-def _set_unit_bits(
-    packed: np.ndarray, units: list[UnitSnapshot], bit: np.int32, *, at_target: bool = False
-) -> None:
-    """ORs ``bit`` into ``packed`` at each unit's tile (or its target tile,
-    for ``at_target``). Units without a target are skipped when
-    ``at_target``, and anything off the map is ignored rather than raising."""
-    height, width = packed.shape
-    for unit in units:
-        x, y = (unit.targetX, unit.targetY) if at_target else (unit.x, unit.y)
-        if x is not None and y is not None and 0 <= x < width and 0 <= y < height:
-            packed[y, x] |= bit
-
-
 def _strength_buckets(
     tick: TickSnapshot, viewer_small_id: int
 ) -> tuple[set[int], set[int], set[int]]:
@@ -295,28 +282,13 @@ def _strength_buckets(
     return stronger, similar, weaker
 
 
-def encode_spatial_packed(
-    header: SnapshotHeader, tick: TickSnapshot, viewer_small_id: int
-) -> np.ndarray:
-    """The spatial observation, bit-packed: ``int32`` ``(height, width)``
-    where bit N of a tile is that tile's value in channel
-    ``SPATIAL_CHANNELS[N]`` (every channel is 0 or 1). ``encode_spatial``
-    is exactly this, unpacked.
-
-    Built directly in packed form because that's what keeps training data
-    loading fast: a full ``[C, H, W]`` tensor is 25 separate full-map
-    arrays, and building + stacking + copying them out of DataLoader
-    workers was the training bottleneck (memory bandwidth, not compute).
-    Here it's a handful of full-map passes:
-
-    - terrain bits: computed once per game and cached (``_terrain_bits``);
-    - all 10 owner-derived channels (ownership, strength, attacks): one
-      lookup table indexed by owner smallID, applied in a single gather;
-    - fallout / defense bonus: two shifts of the tile state;
-    - units: set only at the tiles they occupy.
-    """
-    tile_state = decode_tile_state(header, tick).astype(np.int32)
-    owner_id = tile_state & _PLAYER_ID_MASK
+def owner_bits_table(tick: TickSnapshot, viewer_small_id: int) -> np.ndarray:
+    """``int32`` ``[_PLAYER_ID_MASK + 1]``: for each possible owner smallID,
+    every spatial channel bit that owner's tiles get — all 10 owner-derived
+    channels (ownership, strength, attacks). Indexing it with a tile grid's
+    owner IDs applies them all in one gather. Small and per-tick, so it's
+    built on the CPU even when the gather runs on the GPU
+    (``gpu_encoder.spatial_packed``)."""
     allies = _allied_small_ids(tick, viewer_small_id)
     stronger, similar, weaker = _strength_buckets(tick, viewer_small_id)
     incoming, outgoing = _attack_troops(tick, viewer_small_id)
@@ -340,11 +312,28 @@ def encode_spatial_packed(
     owner_bits[in_range(set(outgoing) - {TERRA_NULLIUS_SMALL_ID})] |= _BIT[
         "owner_attacked_by_viewer"
     ]
+    return owner_bits
 
-    packed: np.ndarray = owner_bits[owner_id]
-    packed |= _terrain_bits(header)
-    packed |= ((tile_state >> _FALLOUT_BIT) & 1) * _BIT["has_fallout"]
-    packed |= ((tile_state >> _DEFENSE_BONUS_BIT) & 1) * _BIT["has_defense_bonus"]
+
+def unit_tile_bits(
+    tick: TickSnapshot, viewer_small_id: int, height: int, width: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(tiles int64 [K], bits int32 [K])``: every unit-derived channel bit,
+    merged per tile — ``tiles`` are flat indices (``y * width + x``), each
+    listed once, and ``bits`` ORs together every unit channel set there.
+    One entry per tile is what lets ``packed.flat[tiles] |= bits`` be a
+    plain scatter on either device. Units at (or, for nukes, targeting) a
+    tile off the map are skipped rather than raising."""
+    allies = _allied_small_ids(tick, viewer_small_id)
+    bits_at: dict[int, int] = {}
+
+    def mark(units: list[UnitSnapshot], channel: str, *, at_target: bool = False) -> None:
+        bit = int(_BIT[channel])
+        for unit in units:
+            x, y = (unit.targetX, unit.targetY) if at_target else (unit.x, unit.y)
+            if x is not None and y is not None and 0 <= x < width and 0 <= y < height:
+                tile = y * width + x
+                bits_at[tile] = bits_at.get(tile, 0) | bit
 
     mine = [u for u in tick.units if u.ownerSmallID == viewer_small_id]
     enemy = [
@@ -355,23 +344,50 @@ def encode_spatial_packed(
         and u.ownerSmallID not in allies
     ]
     for unit_type, channel_name in STRUCTURE_UNIT_TYPES.items():
-        _set_unit_bits(packed, [u for u in mine if u.type == unit_type], _BIT[channel_name])
-    _set_unit_bits(
-        packed, [u for u in enemy if u.type in STRUCTURE_UNIT_TYPES], _BIT["enemy_structure"]
-    )
-    _set_unit_bits(
-        packed, [u for u in enemy if u.type == "SAM Launcher"], _BIT["enemy_sam_launcher"]
-    )
-    _set_unit_bits(packed, [u for u in mine if u.type == "Transport"], _BIT["own_transport"])
-    _set_unit_bits(packed, [u for u in enemy if u.type == "Transport"], _BIT["enemy_transport"])
-    _set_unit_bits(packed, [u for u in mine if u.type == "Warship"], _BIT["own_warship"])
-    _set_unit_bits(packed, [u for u in enemy if u.type == "Warship"], _BIT["enemy_warship"])
-    _set_unit_bits(
-        packed,
-        [u for u in enemy if u.type in NUKE_UNIT_TYPES],
-        _BIT["incoming_nuke_target"],
-        at_target=True,
-    )
+        mark([u for u in mine if u.type == unit_type], channel_name)
+    mark([u for u in enemy if u.type in STRUCTURE_UNIT_TYPES], "enemy_structure")
+    mark([u for u in enemy if u.type == "SAM Launcher"], "enemy_sam_launcher")
+    mark([u for u in mine if u.type == "Transport"], "own_transport")
+    mark([u for u in enemy if u.type == "Transport"], "enemy_transport")
+    mark([u for u in mine if u.type == "Warship"], "own_warship")
+    mark([u for u in enemy if u.type == "Warship"], "enemy_warship")
+    mark([u for u in enemy if u.type in NUKE_UNIT_TYPES], "incoming_nuke_target", at_target=True)
+
+    count = len(bits_at)
+    tiles = np.fromiter(bits_at.keys(), dtype=np.int64, count=count)
+    bits = np.fromiter(bits_at.values(), dtype=np.int32, count=count)
+    return tiles, bits
+
+
+def encode_spatial_packed(
+    header: SnapshotHeader, tick: TickSnapshot, viewer_small_id: int
+) -> np.ndarray:
+    """The spatial observation, bit-packed: ``int32`` ``(height, width)``
+    where bit N of a tile is that tile's value in channel
+    ``SPATIAL_CHANNELS[N]`` (every channel is 0 or 1). ``encode_spatial``
+    is exactly this, unpacked.
+
+    Built directly in packed form because that's what keeps it fast: a
+    full ``[C, H, W]`` tensor is 25 separate full-map arrays. Here it's a
+    handful of full-map passes:
+
+    - terrain bits: computed once per game and cached (``_terrain_bits``);
+    - all 10 owner-derived channels: one gather through
+      ``owner_bits_table``;
+    - fallout / defense bonus: two shifts of the tile state;
+    - units: set only at the tiles they occupy (``unit_tile_bits``).
+
+    Training runs the same steps on the GPU instead
+    (``gpu_encoder.spatial_packed``); this is the CPU path and the
+    reference that one is tested against.
+    """
+    tile_state = decode_tile_state(header, tick).astype(np.int32)
+    packed: np.ndarray = owner_bits_table(tick, viewer_small_id)[tile_state & _PLAYER_ID_MASK]
+    packed |= _terrain_bits(header)
+    packed |= ((tile_state >> _FALLOUT_BIT) & 1) * _BIT["has_fallout"]
+    packed |= ((tile_state >> _DEFENSE_BONUS_BIT) & 1) * _BIT["has_defense_bonus"]
+    tiles, bits = unit_tile_bits(tick, viewer_small_id, header.height, header.width)
+    packed.reshape(-1)[tiles] |= bits
     return packed
 
 
@@ -531,11 +547,12 @@ def _border_edge_counts(
 
 def _land_centroids(
     owner_id: np.ndarray, is_land: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """``(center_x, center_y, has_land)``, each indexed by smallID: the mean
-    tile coordinate of every land tile each owner holds (terra nullius
-    included — the center of unowned land). One ``bincount`` pass per axis
-    for every player at once."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """``(center_x, center_y, has_land, land_counts)``, each indexed by
+    smallID: the mean tile coordinate of every land tile each owner holds
+    (terra nullius included — the center of unowned land), and how many
+    land tiles that is. One ``bincount`` pass per axis for every player at
+    once."""
     rows, columns = np.nonzero(is_land)
     owners = owner_id[rows, columns]
     size = _PLAYER_ID_MASK + 1
@@ -543,7 +560,124 @@ def _land_centroids(
     safe = np.maximum(counts, 1)
     center_x = np.bincount(owners, weights=columns, minlength=size) / safe
     center_y = np.bincount(owners, weights=rows, minlength=size) / safe
-    return center_x, center_y, counts > 0
+    return center_x, center_y, counts > 0, counts
+
+
+# The PLAYER_FEATURES columns that need the whole tile map (border
+# lengths, land centroids, and terra nullius's tile count — every real
+# player's comes from its scalars). player_candidate_scalars leaves them 0;
+# fill_map_player_features (numpy) or gpu_encoder.fill_map_player_features
+# (torch) fills them in.
+MAP_PLAYER_FEATURES = (
+    "shared_border_log1p",
+    "centroid_dx",
+    "centroid_dy",
+    "centroid_distance",
+)
+
+
+def player_candidate_scalars(
+    tick: TickSnapshot, viewer_small_id: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """``encode_player_candidates`` without the tile map: the same
+    ``(small_ids, features)``, with every ``MAP_PLAYER_FEATURES`` column and
+    terra nullius's ``tiles_owned_log1p`` left 0. Only per-player scalars —
+    no full-map work — so it's cheap on the CPU.
+
+    Raises:
+        ValueError: if no player in this tick has ``viewer_small_id``.
+    """
+    viewer = next((p for p in tick.players if p.smallID == viewer_small_id), None)
+    if viewer is None:
+        raise ValueError(f"no player with smallID {viewer_small_id} in this tick")
+
+    allies = _allied_small_ids(tick, viewer_small_id)
+    incoming, outgoing = _attack_troops(tick, viewer_small_id)
+    viewer_troops_log = np.log1p(viewer.troops)
+
+    structures: dict[int, int] = {}
+    has_sam: set[int] = set()
+    for unit in tick.units:
+        if unit.type in STRUCTURE_UNIT_TYPES:
+            structures[unit.ownerSmallID] = structures.get(unit.ownerSmallID, 0) + 1
+        if unit.type == "SAM Launcher":
+            has_sam.add(unit.ownerSmallID)
+
+    small_ids = [TERRA_NULLIUS_SMALL_ID]
+    rows: list[dict[str, float]] = [
+        {
+            "is_terra_nullius": 1.0,
+            # Unowned land has no troops, so the viewer's whole army is the
+            # advantage.
+            "troop_advantage_log_ratio": viewer_troops_log,
+            "viewer_is_attacking": float(TERRA_NULLIUS_SMALL_ID in outgoing),
+            "outgoing_attack_troops_log1p": np.log1p(outgoing.get(TERRA_NULLIUS_SMALL_ID, 0.0)),
+        }
+    ]
+    others = sorted(
+        (p for p in tick.players if p.smallID != viewer_small_id and p.isAlive),
+        key=lambda p: p.smallID,
+    )
+    for player in others:
+        small_ids.append(player.smallID)
+        rows.append(
+            {
+                "is_ally": float(player.smallID in allies),
+                "is_human": float(player.clientID is not None),
+                "is_traitor": float(player.isTraitor),
+                "tiles_owned_log1p": np.log1p(player.numTilesOwned),
+                "troops_log1p": np.log1p(player.troops),
+                "gold_log1p": np.log1p(float(player.gold)),
+                "troop_advantage_log_ratio": viewer_troops_log - np.log1p(player.troops),
+                "is_attacking_viewer": float(player.smallID in incoming),
+                "viewer_is_attacking": float(player.smallID in outgoing),
+                "incoming_attack_troops_log1p": np.log1p(incoming.get(player.smallID, 0.0)),
+                "outgoing_attack_troops_log1p": np.log1p(outgoing.get(player.smallID, 0.0)),
+                "troops_per_tile_log1p": np.log1p(player.troops / max(player.numTilesOwned, 1)),
+                "is_nation": float(player.type == "NATION"),
+                "is_bot": float(player.type == "BOT"),
+                "structure_count_log1p": np.log1p(structures.get(player.smallID, 0)),
+                "has_sam_launcher": float(player.smallID in has_sam),
+            }
+        )
+    # Each row is a dict ordered by PLAYER_FEATURES; anything a row doesn't
+    # set (e.g. troops for terra nullius) is 0. Building rows by name rather
+    # than by position is what keeps a new feature from silently shifting
+    # every column after it.
+    features = [[row.get(name, 0.0) for name in PLAYER_FEATURES] for row in rows]
+    return np.array(small_ids, dtype=np.int64), np.array(features, dtype=np.float32)
+
+
+def fill_map_player_features(
+    features: np.ndarray,
+    small_ids: np.ndarray,
+    owner_id: np.ndarray,
+    is_land: np.ndarray,
+    viewer_small_id: int,
+) -> None:
+    """Fills ``player_candidate_scalars``'s map-derived columns in place
+    (``MAP_PLAYER_FEATURES`` plus terra nullius's ``tiles_owned_log1p``),
+    from the tick's owner grid and the map's land mask.
+
+    Values are computed in float64 and rounded to float32 once, exactly as
+    when every row was built in float64 and converted at the end."""
+    column = PLAYER_FEATURES.index
+    height, width = owner_id.shape
+    border = _border_edge_counts(owner_id, is_land, viewer_small_id)
+    center_x, center_y, has_land, land_counts = _land_centroids(owner_id, is_land)
+
+    # Terra nullius is always candidate 0; its tile count is its unowned land.
+    features[0, column("tiles_owned_log1p")] = np.log1p(land_counts[TERRA_NULLIUS_SMALL_ID])
+    features[:, column("shared_border_log1p")] = np.log1p(border[small_ids])
+    # Where each candidate's land is relative to the viewer's own, as a
+    # fraction of the map; zero if either side owns none (e.g. the viewer
+    # just died, or no unowned land is left).
+    located = has_land[small_ids] & has_land[viewer_small_id]
+    dx = (center_x[small_ids] - center_x[viewer_small_id]) / width
+    dy = (center_y[small_ids] - center_y[viewer_small_id]) / height
+    features[:, column("centroid_dx")] = np.where(located, dx, 0.0)
+    features[:, column("centroid_dy")] = np.where(located, dy, 0.0)
+    features[:, column("centroid_distance")] = np.where(located, np.hypot(dx, dy), 0.0)
 
 
 def encode_player_candidates(
@@ -564,84 +698,11 @@ def encode_player_candidates(
     Raises:
         ValueError: if no player in this tick has ``viewer_small_id``.
     """
-    viewer = next((p for p in tick.players if p.smallID == viewer_small_id), None)
-    if viewer is None:
-        raise ValueError(f"no player with smallID {viewer_small_id} in this tick")
-
+    small_ids, features = player_candidate_scalars(tick, viewer_small_id)
     is_land = ((decode_terrain(header) >> _IS_LAND_BIT) & 1).astype(bool)
     owner_id = decode_tile_state(header, tick) & _PLAYER_ID_MASK
-    border = _border_edge_counts(owner_id, is_land, viewer_small_id)
-    allies = _allied_small_ids(tick, viewer_small_id)
-    incoming, outgoing = _attack_troops(tick, viewer_small_id)
-    viewer_troops_log = np.log1p(viewer.troops)
-    center_x, center_y, has_land = _land_centroids(owner_id, is_land)
-
-    structures: dict[int, int] = {}
-    has_sam: set[int] = set()
-    for unit in tick.units:
-        if unit.type in STRUCTURE_UNIT_TYPES:
-            structures[unit.ownerSmallID] = structures.get(unit.ownerSmallID, 0) + 1
-        if unit.type == "SAM Launcher":
-            has_sam.add(unit.ownerSmallID)
-
-    def location(small_id: int) -> dict[str, float]:
-        # Relative to the viewer's own land; zero if either side owns none
-        # (e.g. the viewer just died, or no unowned land is left).
-        if not (has_land[small_id] and has_land[viewer_small_id]):
-            return {}
-        dx = (center_x[small_id] - center_x[viewer_small_id]) / header.width
-        dy = (center_y[small_id] - center_y[viewer_small_id]) / header.height
-        return {"centroid_dx": dx, "centroid_dy": dy, "centroid_distance": float(np.hypot(dx, dy))}
-
-    unowned_land = int((is_land & (owner_id == TERRA_NULLIUS_SMALL_ID)).sum())
-    small_ids = [TERRA_NULLIUS_SMALL_ID]
-    rows: list[dict[str, float]] = [
-        {
-            "is_terra_nullius": 1.0,
-            "tiles_owned_log1p": np.log1p(unowned_land),
-            # Unowned land has no troops, so the viewer's whole army is the
-            # advantage.
-            "troop_advantage_log_ratio": viewer_troops_log,
-            "shared_border_log1p": np.log1p(border[TERRA_NULLIUS_SMALL_ID]),
-            "viewer_is_attacking": float(TERRA_NULLIUS_SMALL_ID in outgoing),
-            "outgoing_attack_troops_log1p": np.log1p(outgoing.get(TERRA_NULLIUS_SMALL_ID, 0.0)),
-            **location(TERRA_NULLIUS_SMALL_ID),
-        }
-    ]
-    others = sorted(
-        (p for p in tick.players if p.smallID != viewer_small_id and p.isAlive),
-        key=lambda p: p.smallID,
-    )
-    for player in others:
-        small_ids.append(player.smallID)
-        rows.append(
-            {
-                "is_ally": float(player.smallID in allies),
-                "is_human": float(player.clientID is not None),
-                "is_traitor": float(player.isTraitor),
-                "tiles_owned_log1p": np.log1p(player.numTilesOwned),
-                "troops_log1p": np.log1p(player.troops),
-                "gold_log1p": np.log1p(float(player.gold)),
-                "troop_advantage_log_ratio": viewer_troops_log - np.log1p(player.troops),
-                "shared_border_log1p": np.log1p(border[player.smallID]),
-                "is_attacking_viewer": float(player.smallID in incoming),
-                "viewer_is_attacking": float(player.smallID in outgoing),
-                "incoming_attack_troops_log1p": np.log1p(incoming.get(player.smallID, 0.0)),
-                "outgoing_attack_troops_log1p": np.log1p(outgoing.get(player.smallID, 0.0)),
-                "troops_per_tile_log1p": np.log1p(player.troops / max(player.numTilesOwned, 1)),
-                "is_nation": float(player.type == "NATION"),
-                "is_bot": float(player.type == "BOT"),
-                "structure_count_log1p": np.log1p(structures.get(player.smallID, 0)),
-                "has_sam_launcher": float(player.smallID in has_sam),
-                **location(player.smallID),
-            }
-        )
-    # Each row is a dict ordered by PLAYER_FEATURES; anything a row doesn't
-    # set (e.g. troops for terra nullius) is 0. Building rows by name rather
-    # than by position is what keeps a new feature from silently shifting
-    # every column after it.
-    features = [[row.get(name, 0.0) for name in PLAYER_FEATURES] for row in rows]
-    return np.array(small_ids, dtype=np.int64), np.array(features, dtype=np.float32)
+    fill_map_player_features(features, small_ids, owner_id, is_land, viewer_small_id)
+    return small_ids, features
 
 
 def encode_candidate_cells(
