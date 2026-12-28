@@ -98,6 +98,8 @@ export interface PlayerScalars {
   /** Gold is a bigint in the engine; serialized as a decimal string. */
   gold: string;
   troops: number;
+  /** The engine's troop cap for this player (Config.maxTroops). */
+  maxTroops: number;
 }
 
 export interface UnitSnapshot {

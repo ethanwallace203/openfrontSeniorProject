@@ -28,7 +28,13 @@ import torch.nn.functional as functional
 from torch import Tensor
 from torch.utils.data import DataLoader, Dataset, Sampler
 
-from openfront_il.features.action_encoder import ACTION_TYPES, UNIT_TYPES
+from openfront_il.features import gpu_encoder
+from openfront_il.features.action_encoder import (
+    ACTION_TYPES,
+    AMOUNT_BUCKET_VALUES,
+    TILE_RULES,
+    UNIT_TYPES,
+)
 from openfront_il.features.example_loader import ExampleTable
 from openfront_il.features.observation_encoder import (
     FLAT_FEATURES,
@@ -96,9 +102,9 @@ class BCDataset(Dataset[dict[str, Tensor]]):
     tradeoffs (shared with ``evaluation/``, which uses the same table).
     """
 
-    def __init__(self, game_ids: list[str]) -> None:
+    def __init__(self, game_ids: list[str], *, cell_factor: int = 8) -> None:
         self.game_ids = game_ids
-        self.table = ExampleTable(game_ids)
+        self.table = ExampleTable(game_ids, cell_factor=cell_factor)
 
     def __len__(self) -> int:
         return len(self.table)
@@ -107,19 +113,35 @@ class BCDataset(Dataset[dict[str, Tensor]]):
         self.table.close()
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
-        example = self.table.example(index)
+        """One *raw* example (``ExampleTable.raw_example``): the workers do
+        only the CPU-bound part, and ``DeviceBatchEncoder`` builds the
+        spatial tensor, tile mask, player features and candidate cells on
+        the training device."""
+        example = self.table.raw_example(index)
+
+        def scalar(key: str) -> Tensor:
+            return torch.tensor(int(example[key]), dtype=torch.long)
+
         return {
-            "spatial": torch.from_numpy(example["spatial"]),
-            "flat": torch.from_numpy(example["flat"]),
-            "action_type": torch.tensor(int(example["action_type"]), dtype=torch.long),
-            "unit_type": torch.tensor(int(example["unit_type"]), dtype=torch.long),
-            "action_type_legal": torch.from_numpy(example["legality_mask"]),
-            "target_x": torch.tensor(int(example["target_x"]), dtype=torch.long),
-            "target_y": torch.tensor(int(example["target_y"]), dtype=torch.long),
-            "tile_legal": torch.from_numpy(example["tile_legal"]),
-            "player_features": torch.from_numpy(example["player_features"]),
-            "player_legal": torch.from_numpy(example["player_legal"]),
-            "target_player": torch.tensor(int(example["target_player"]), dtype=torch.long),
+            # [1, H, W] so collate pads it like a spatial tensor.
+            "tile_state": torch.from_numpy(np.asarray(example["tile_state"])).unsqueeze(0),
+            "owner_bits": torch.from_numpy(np.asarray(example["owner_bits"])),
+            "unit_tiles": torch.from_numpy(np.asarray(example["unit_tiles"])),
+            "unit_bits": torch.from_numpy(np.asarray(example["unit_bits"])),
+            "candidate_ids": torch.from_numpy(np.asarray(example["candidate_ids"])),
+            "player_features": torch.from_numpy(np.asarray(example["player_scalars"])),
+            "game_index": scalar("game_index"),
+            "viewer_small_id": scalar("viewer_small_id"),
+            "tile_rule": scalar("tile_rule"),
+            "flat": torch.from_numpy(np.asarray(example["flat"])),
+            "action_type": scalar("action_type"),
+            "unit_type": scalar("unit_type"),
+            "action_type_legal": torch.from_numpy(np.asarray(example["legality_mask"])),
+            "target_x": scalar("target_x"),
+            "target_y": scalar("target_y"),
+            "player_legal": torch.from_numpy(np.asarray(example["player_legal"])),
+            "target_player": scalar("target_player"),
+            "amount_bucket": scalar("amount_bucket"),
         }
 
 
@@ -233,24 +255,37 @@ def collate_examples(batch: list[dict[str, Tensor]]) -> dict[str, Tensor]:
     the batch's max ``N``, and a ``player_valid`` mask marks the real
     candidates — ``PolicyNetwork`` uses it to keep padded slots out of
     the ``target_player`` softmax.
+
+    Items can also carry ``spatial_packed`` (bit-packed channels, see
+    ``unpack_spatial``) instead of ``spatial``; either is padded the same
+    way — a zero byte unpacks to all-zero channels — and the batch keeps
+    whichever key the items had.
+
+    Items from ``BCDataset`` are *raw* (they carry ``tile_state``, see
+    ``ExampleTable.raw_example``): no spatial, ``tile_legal`` or
+    ``candidate_cells`` yet — ``DeviceBatchEncoder`` builds those on the
+    device. Their ``tile_state`` is padded with 0 (unowned, no fallout),
+    ``candidate_ids`` like the player features, and each item's
+    variable-length unit list is concatenated with ``unit_counts`` marking
+    where each item's entries end.
     """
-    max_height = max(item["spatial"].shape[1] for item in batch)
-    max_width = max(item["spatial"].shape[2] for item in batch)
+    raw = "tile_state" in batch[0]
+    spatial_key = next(
+        key for key in ("tile_state", "spatial_packed", "spatial") if key in batch[0]
+    )
+    max_height = max(item[spatial_key].shape[1] for item in batch)
+    max_width = max(item[spatial_key].shape[2] for item in batch)
     max_candidates = max(item["player_features"].shape[0] for item in batch)
 
     padded_spatial = []
-    padded_tile_legal = []
     padded_player_features = []
     padded_player_legal = []
     player_valid = []
     for item in batch:
-        spatial = item["spatial"]
+        spatial = item[spatial_key]
         pad_bottom = max_height - spatial.shape[1]
         pad_right = max_width - spatial.shape[2]
         padded_spatial.append(functional.pad(spatial, (0, pad_right, 0, pad_bottom)))
-        padded_tile_legal.append(
-            functional.pad(item["tile_legal"], (0, pad_right, 0, pad_bottom), value=False)
-        )
 
         candidate_count = item["player_features"].shape[0]
         pad_candidates = max_candidates - candidate_count
@@ -262,19 +297,74 @@ def collate_examples(batch: list[dict[str, Tensor]]) -> dict[str, Tensor]:
         )
         player_valid.append(torch.arange(max_candidates) < candidate_count)
 
-    return {
-        "spatial": torch.stack(padded_spatial),
+    collated = {
+        spatial_key: torch.stack(padded_spatial),
         "flat": torch.stack([item["flat"] for item in batch]),
         "action_type": torch.stack([item["action_type"] for item in batch]),
         "unit_type": torch.stack([item["unit_type"] for item in batch]),
         "action_type_legal": torch.stack([item["action_type_legal"] for item in batch]),
         "target_x": torch.stack([item["target_x"] for item in batch]),
         "target_y": torch.stack([item["target_y"] for item in batch]),
-        "tile_legal": torch.stack(padded_tile_legal),
         "player_features": torch.stack(padded_player_features),
         "player_legal": torch.stack(padded_player_legal),
         "player_valid": torch.stack(player_valid),
         "target_player": torch.stack([item["target_player"] for item in batch]),
+        "amount_bucket": torch.stack([item["amount_bucket"] for item in batch]),
+    }
+    if raw:
+        collated.update(_collate_raw_fields(batch, max_candidates))
+    else:
+        collated.update(_collate_map_fields(batch, max_height, max_width))
+    return collated
+
+
+def _collate_map_fields(
+    batch: list[dict[str, Tensor]], max_height: int, max_width: int
+) -> dict[str, Tensor]:
+    """``tile_legal`` and ``candidate_cells`` of ready-made items, padded to
+    the batch's largest map (``False`` / ``-1``: never legal, no owner)."""
+    # max(H_i) // f == max(H_i // f), so padding every cell grid to the
+    # batch's largest one matches the feature map of the padded spatial.
+    max_cell_height = max(item["candidate_cells"].shape[0] for item in batch)
+    max_cell_width = max(item["candidate_cells"].shape[1] for item in batch)
+    tile_legal = []
+    candidate_cells = []
+    for item in batch:
+        legal = item["tile_legal"]
+        tile_legal.append(
+            functional.pad(
+                legal, (0, max_width - legal.shape[1], 0, max_height - legal.shape[0]), value=False
+            )
+        )
+        cells = item["candidate_cells"].long()
+        candidate_cells.append(
+            functional.pad(
+                cells,
+                (0, max_cell_width - cells.shape[1], 0, max_cell_height - cells.shape[0]),
+                value=-1,
+            )
+        )
+    return {"tile_legal": torch.stack(tile_legal), "candidate_cells": torch.stack(candidate_cells)}
+
+
+def _collate_raw_fields(batch: list[dict[str, Tensor]], max_candidates: int) -> dict[str, Tensor]:
+    """The extra inputs ``DeviceBatchEncoder`` needs from raw items."""
+    return {
+        "owner_bits": torch.stack([item["owner_bits"] for item in batch]),
+        "unit_tiles": torch.cat([item["unit_tiles"] for item in batch]),
+        "unit_bits": torch.cat([item["unit_bits"] for item in batch]),
+        "unit_counts": torch.tensor([len(item["unit_tiles"]) for item in batch], dtype=torch.long),
+        "candidate_ids": torch.stack(
+            [
+                functional.pad(
+                    item["candidate_ids"], (0, max_candidates - len(item["candidate_ids"]))
+                )
+                for item in batch
+            ]
+        ),
+        "game_index": torch.stack([item["game_index"] for item in batch]),
+        "viewer_small_id": torch.stack([item["viewer_small_id"] for item in batch]),
+        "tile_rule": torch.stack([item["tile_rule"] for item in batch]),
     }
 
 
@@ -350,10 +440,138 @@ def _autocast(device: torch.device, enabled: bool) -> AbstractContextManager[obj
     return nullcontext()
 
 
-def _to_device(batch: dict[str, Tensor], device: torch.device) -> dict[str, Tensor]:
+def unpack_spatial(packed: Tensor, channels: int) -> Tensor:
+    """``observation_encoder.unpack_spatial``, batched and on whatever device
+    ``packed`` is on: ``[B, 1, H, W]`` ``int32`` (bit ``c`` = channel ``c``)
+    -> ``[B, C, H, W]`` ``uint8`` of 0/1. One shift-and-mask per channel —
+    trivial next to the forward pass when run on the GPU."""
+    bits = packed[:, 0]
+    out = torch.empty(
+        (bits.shape[0], channels, *bits.shape[1:]), dtype=torch.uint8, device=packed.device
+    )
+    for channel in range(channels):
+        out[:, channel] = ((bits >> channel) & 1).to(torch.uint8)
+    return out
+
+
+# Collated raw fields DeviceBatchEncoder consumes; none reach the model.
+_RAW_FIELDS = (
+    "tile_state",
+    "owner_bits",
+    "unit_tiles",
+    "unit_bits",
+    "unit_counts",
+    "candidate_ids",
+    "game_index",
+    "viewer_small_id",
+    "tile_rule",
+)
+
+
+class DeviceBatchEncoder:
+    """Turns a collated raw batch (``BCDataset`` items) into what the model
+    reads — ``spatial_packed``, ``tile_legal``, the full
+    ``player_features`` and ``candidate_cells`` — by running
+    ``gpu_encoder.encode_example`` on the batch's device, one example at a
+    time. See ``features/gpu_encoder.py`` for why this work moved off the
+    DataLoader workers.
+
+    Holds each game's terrain on the device after first use: it never
+    changes within a game, so it's decoded once instead of every example
+    (a few MB per game, uint8).
+    """
+
+    def __init__(self, table: ExampleTable, device: torch.device) -> None:
+        self.table = table
+        self.device = device
+        self._terrain: dict[int, Tensor] = {}
+
+    def _terrain_for(self, game_index: int) -> Tensor:
+        terrain = self._terrain.get(game_index)
+        if terrain is None:
+            terrain = torch.from_numpy(self.table.terrain(game_index)).to(self.device)
+            self._terrain[game_index] = terrain
+        return terrain
+
+    def encode(self, cpu_batch: dict[str, Tensor], moved: dict[str, Tensor]) -> dict[str, Tensor]:
+        """``moved`` is ``cpu_batch`` already copied to the device. The small
+        per-example scalars are read from ``cpu_batch`` so that reading them
+        never waits on the GPU."""
+        game_indices = cpu_batch["game_index"].tolist()
+        viewers = cpu_batch["viewer_small_id"].tolist()
+        rules = cpu_batch["tile_rule"].tolist()
+        candidate_counts = cpu_batch["player_valid"].sum(dim=1).tolist()
+        unit_ends = cpu_batch["unit_counts"].cumsum(0).tolist()
+
+        tile_state = moved["tile_state"][:, 0]
+        batch_size, height, width = tile_state.shape
+        factor = self.table.cell_factor
+        packed = torch.zeros((batch_size, 1, height, width), dtype=torch.int32, device=self.device)
+        tile_legal = torch.zeros((batch_size, height, width), dtype=torch.bool, device=self.device)
+        cells = torch.full(
+            (batch_size, height // factor, width // factor),
+            -1,
+            dtype=torch.long,
+            device=self.device,
+        )
+        player_features = moved["player_features"].clone()
+
+        unit_start = 0
+        for b in range(batch_size):
+            terrain = self._terrain_for(game_indices[b])
+            h, w = terrain.shape
+            count = candidate_counts[b]
+            encoded = gpu_encoder.encode_example(
+                # Crop off any collate padding: each map is encoded at its own size.
+                tile_state=tile_state[b, :h, :w],
+                terrain=terrain,
+                owner_bits=moved["owner_bits"][b],
+                unit_tiles=moved["unit_tiles"][unit_start : unit_ends[b]],
+                unit_bits=moved["unit_bits"][unit_start : unit_ends[b]],
+                viewer_small_id=viewers[b],
+                candidate_small_ids=moved["candidate_ids"][b, :count],
+                player_scalars=moved["player_features"][b, :count],
+                tile_rule=TILE_RULES[rules[b]],
+                cell_factor=factor,
+            )
+            unit_start = unit_ends[b]
+            packed[b, 0, :h, :w] = encoded.spatial_packed
+            tile_legal[b, :h, :w] = encoded.tile_legal
+            cell_h, cell_w = encoded.candidate_cells.shape
+            cells[b, :cell_h, :cell_w] = encoded.candidate_cells
+            player_features[b, :count] = encoded.player_features
+
+        encoded_batch = {name: value for name, value in moved.items() if name not in _RAW_FIELDS}
+        encoded_batch.update(
+            spatial_packed=packed,
+            tile_legal=tile_legal,
+            candidate_cells=cells,
+            player_features=player_features,
+        )
+        return encoded_batch
+
+
+def _to_device(
+    batch: dict[str, Tensor],
+    device: torch.device,
+    encoder: DeviceBatchEncoder | None = None,
+) -> dict[str, Tensor]:
+    """Copies a collated batch to ``device``. A raw ``BCDataset`` batch is
+    then encoded there by ``encoder`` (required for one), and a packed
+    spatial tensor is unpacked."""
     # non_blocking pairs with the DataLoader's pin_memory to overlap the
     # host->GPU copy with compute; it's a plain copy on CPU.
-    return {name: tensor.to(device, non_blocking=True) for name, tensor in batch.items()}
+    moved = {name: tensor.to(device, non_blocking=True) for name, tensor in batch.items()}
+    if "tile_state" in moved:
+        if encoder is None:
+            raise ValueError("a raw BCDataset batch needs a DeviceBatchEncoder to encode it")
+        moved = encoder.encode(batch, moved)
+    # Unpack after the copy, so the 8x-smaller packed form is what crosses
+    # from the worker processes and over PCIe.
+    packed = moved.pop("spatial_packed", None)
+    if packed is not None:
+        moved["spatial"] = unpack_spatial(packed, len(SPATIAL_CHANNELS))
+    return moved
 
 
 def _make_loader(
@@ -364,9 +582,11 @@ def _make_loader(
     device: torch.device,
     persistent: bool,
 ) -> DataLoader[dict[str, Tensor]]:
-    """DataLoader with ``num_workers`` background processes rebuilding
-    examples (decompressing each map is the CPU-bound bottleneck — see
-    ``training/README.md``) while the model trains on the previous batch.
+    """DataLoader with ``num_workers`` background processes reading and
+    decoding raw examples while the model trains on the previous batch.
+    Workers do only the CPU-bound part (``ExampleTable.raw_example``); the
+    whole-map encoding runs on the device in ``DeviceBatchEncoder``, so far
+    fewer workers keep the GPU fed (see ``training/README.md``).
 
     On Linux workers are forked, so they inherit the parent's
     ``ExampleTable`` (rows + snapshot index, not the snapshots themselves —
@@ -417,6 +637,7 @@ def _compute_loss(
         batch["player_features"],
         batch["player_valid"],
         action_type=batch["action_type"],
+        candidate_cells=batch["candidate_cells"],
     )
     action_loss = (
         masked_cross_entropy(
@@ -447,7 +668,20 @@ def _compute_loss(
         )
         * training_config.target_player_loss_weight
     )
-    return action_loss + unit_loss + tile_loss + player_loss, logits
+
+    # Every amount bucket is always a legal choice, so the "mask" is all
+    # True — _argument_loss is reused for its empty-batch handling.
+    has_amount = batch["amount_bucket"] >= 0
+    amount_logits = logits["amount"][has_amount]
+    amount_loss = (
+        _argument_loss(
+            amount_logits,
+            batch["amount_bucket"][has_amount],
+            torch.ones_like(amount_logits, dtype=torch.bool),
+        )
+        * training_config.amount_loss_weight
+    )
+    return action_loss + unit_loss + tile_loss + player_loss + amount_loss, logits
 
 
 def _evaluate(
@@ -456,6 +690,7 @@ def _evaluate(
     training_config: TrainingConfig,
     action_type_weight: Tensor,
     device: torch.device | None = None,
+    encoder: DeviceBatchEncoder | None = None,
 ) -> tuple[float, dict[str, float]]:
     device = device if device is not None else torch.device("cpu")
     policy.eval()
@@ -467,9 +702,11 @@ def _evaluate(
     correct_tile = 0
     player_examples = 0
     correct_player = 0
+    amount_examples = 0
+    correct_amount = 0
     with torch.no_grad():
         for cpu_batch in data_loader:
-            batch = _to_device(cpu_batch, device)
+            batch = _to_device(cpu_batch, device, encoder)
             with _autocast(device, training_config.mixed_precision):
                 loss, logits = _compute_loss(policy, batch, training_config, action_type_weight)
             batch_size = batch["action_type"].shape[0]
@@ -492,12 +729,20 @@ def _evaluate(
             correct_player += int(
                 (player_predictions == batch["target_player"][has_player]).sum().item()
             )
+
+            has_amount = batch["amount_bucket"] >= 0
+            amount_examples += int(has_amount.sum().item())
+            amount_predictions = logits["amount"][has_amount].argmax(dim=-1)
+            correct_amount += int(
+                (amount_predictions == batch["amount_bucket"][has_amount]).sum().item()
+            )
     if total_examples == 0:
         return 0.0, {
             "action_type_accuracy": 0.0,
             "unit_type_accuracy": 0.0,
             "tile_target_accuracy": 0.0,
             "target_player_accuracy": 0.0,
+            "amount_accuracy": 0.0,
         }
     return total_loss / total_examples, {
         "action_type_accuracy": correct_action_type / total_examples,
@@ -505,6 +750,7 @@ def _evaluate(
         # Over only the rows that take each argument; 0.0 when there are none.
         "tile_target_accuracy": correct_tile / max(tile_examples, 1),
         "target_player_accuracy": correct_player / max(player_examples, 1),
+        "amount_accuracy": correct_amount / max(amount_examples, 1),
     }
 
 
@@ -524,6 +770,7 @@ def build_model_for_config(model_config: ModelConfig) -> tuple[PolicyNetwork, Ch
         action_type_count=len(ACTION_TYPES),
         unit_type_count=len(UNIT_TYPES),
         player_feature_dim=len(PLAYER_FEATURES),
+        amount_bucket_count=len(AMOUNT_BUCKET_VALUES),
         hidden_dim=model_config.policy_network.hidden_dim,
     )
     metadata = CheckpointMetadata(
@@ -567,17 +814,24 @@ def train(training_config: TrainingConfig, model_config: ModelConfig) -> Path:
         training_config.num_workers,
     )
 
-    train_dataset = BCDataset(train_ids)
+    # Same factor SpatialEncoder.downsample_factor derives (one 2x pool per
+    # conv layer), so each example's candidate_cells grid lines up with the
+    # feature map the model will produce.
+    cell_factor = 2 ** len(model_config.spatial_encoder.conv_channels)
+    train_dataset = BCDataset(train_ids, cell_factor=cell_factor)
     train_loader = _make_loader(
         train_dataset, training_config, shuffle=True, device=device, persistent=True
     )
+    train_encoder = DeviceBatchEncoder(train_dataset.table, device)
     val_loader: DataLoader[dict[str, Tensor]] | None = None
+    val_encoder: DeviceBatchEncoder | None = None
     if val_ids:
-        val_dataset = BCDataset(val_ids)
+        val_dataset = BCDataset(val_ids, cell_factor=cell_factor)
         if len(val_dataset) > 0:
             val_loader = _make_loader(
                 val_dataset, training_config, shuffle=False, device=device, persistent=False
             )
+            val_encoder = DeviceBatchEncoder(val_dataset.table, device)
     logger.info(
         "examples: %d train, %d val (before noop subsampling at keep=%.2f); "
         "~%d train batches per epoch",
@@ -592,7 +846,6 @@ def train(training_config: TrainingConfig, model_config: ModelConfig) -> Path:
     metadata.training_config = training_config.model_dump()
     metadata.seed = training_config.seed
     optimizer = torch.optim.Adam(policy.parameters(), lr=training_config.learning_rate)
-
     action_type_weight = torch.ones(len(ACTION_TYPES), device=device)
     # Dividing by the keep fraction undoes the subsampling in expectation:
     # each kept noop stands in for 1/keep of them, so the model still
@@ -612,7 +865,7 @@ def train(training_config: TrainingConfig, model_config: ModelConfig) -> Path:
         expected_batches = len(train_loader)
         epoch_start = time.monotonic()
         for batch_index, cpu_batch in enumerate(train_loader, start=1):
-            batch = _to_device(cpu_batch, device)
+            batch = _to_device(cpu_batch, device, train_encoder)
             optimizer.zero_grad()
             with _autocast(device, training_config.mixed_precision):
                 loss, _ = _compute_loss(policy, batch, training_config, action_type_weight)
@@ -638,7 +891,7 @@ def train(training_config: TrainingConfig, model_config: ModelConfig) -> Path:
 
         if val_loader is not None:
             val_loss, val_metrics = _evaluate(
-                policy, val_loader, training_config, action_type_weight, device
+                policy, val_loader, training_config, action_type_weight, device, val_encoder
             )
         else:
             val_loss, val_metrics = train_loss, {}
