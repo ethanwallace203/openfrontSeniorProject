@@ -689,10 +689,13 @@ def _evaluate(
     data_loader: DataLoader[dict[str, Tensor]],
     training_config: TrainingConfig,
     action_type_weight: Tensor,
+<<<<<<< HEAD
+    device: torch.device,
+=======
     device: torch.device | None = None,
     encoder: DeviceBatchEncoder | None = None,
+>>>>>>> 7280fd4f302aac1bd2a7a491f366336830b2139a
 ) -> tuple[float, dict[str, float]]:
-    device = device if device is not None else torch.device("cpu")
     policy.eval()
     total_loss = 0.0
     total_examples = 0
@@ -705,10 +708,16 @@ def _evaluate(
     amount_examples = 0
     correct_amount = 0
     with torch.no_grad():
+<<<<<<< HEAD
+        for batch in data_loader:
+            batch = _to_device(batch, device)
+            loss, logits = _compute_loss(policy, batch, training_config, action_type_weight)
+=======
         for cpu_batch in data_loader:
             batch = _to_device(cpu_batch, device, encoder)
             with _autocast(device, training_config.mixed_precision):
                 loss, logits = _compute_loss(policy, batch, training_config, action_type_weight)
+>>>>>>> 7280fd4f302aac1bd2a7a491f366336830b2139a
             batch_size = batch["action_type"].shape[0]
             total_loss += loss.item() * batch_size
             total_examples += batch_size

@@ -196,7 +196,7 @@ this prototype's bar is:
    take that argument, conditioned on the true action type, against a
    uniform-over-legal-choices baseline (their number of choices varies
    per example, so a most-common-class baseline doesn't apply).
-2. **Is the resulting checkpoint loadable by a follow-on RL stage?**
+2. **Is the resulting checkpoint loadable by the RL stage?**
    `models/checkpoint_format.py` defines the saved schema;
    `evaluation/held_out_report.py` should confirm a freshly loaded
    checkpoint reproduces the same held-out metrics as the one recorded at

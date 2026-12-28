@@ -76,6 +76,7 @@ export interface SnapshotHeader {
 }
 
 export interface PlayerScalars {
+<<<<<<< HEAD
   /**
    * The engine's PlayerID — what every intent target field (`targetID`,
    * `recipient`, `target`, `requestor`) refers to. Distinct from
@@ -86,6 +87,12 @@ export interface PlayerScalars {
    */
   id: string;
   /** null for nations and tribes; identifies whose connection sent an intent. */
+=======
+  /** The engine's PlayerID — what intents reference players by
+   * (attack.targetID, donate_*.recipient, ...). Not the same as clientID,
+   * and the only stable handle for nations/bots, which have no clientID. */
+  id: string;
+>>>>>>> 8a50c88be076cdf0a8014ce1460ac0fbb595ad75
   clientID: string | null;
   smallID: number;
   username: string;

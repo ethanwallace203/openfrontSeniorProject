@@ -1,7 +1,15 @@
 # Live Play Plan: BC Policy → Gymnasium Env → Rendered Game
 
+> **Status:** this is the original plan, kept as a design record. The RL stage
+> it refers to is now built, and some pieces landed under different names: the
+> Gymnasium env is `src/openfront_rl/env.py`, the policy agent is
+> `src/openfront_il/agent/play.py`, the live engine client is
+> `src/openfront_il/agent/live_game.py` (driving
+> `engine/bridge/src/liveGame.ts`), and the play script is
+> `scripts/06_play_live.py`. See `docs/rl_handoff.md` for the RL side.
+
 How to get the behavior-cloned policy acting inside a running OpenFront game:
-first headless (a Gymnasium env, for evaluation and the later RL stage), then
+first headless (a Gymnasium env, for evaluation and the RL stage), then
 in the real rendered browser client.
 
 ## Architecture
